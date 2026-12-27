@@ -1,0 +1,176 @@
+name: AER Unified Verify
+
+# Standard Single-DAG Thin Template (AV03 / V1.1)
+# - One shared computation owner executes equivalent unit tests once.
+# - Separate top-level CI and AER Verify Gate jobs preserve original Required Check names.
+# - No checks:write, no elevated pull_request_target execution, no skipped-success.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  shared-tests:
+    name: Shared Deterministic Tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      tested_tree_sha: ${{ steps.pin.outputs.tested_tree_sha }}
+      tested_commit_sha: ${{ steps.pin.outputs.tested_commit_sha }}
+      artifact_name: ${{ steps.pin.outputs.artifact_name }}
+    steps:
+      - name: Checkout fixed commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record exact four SHAs and tree
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          TREE_SHA="$(git rev-parse HEAD^{tree})"
+          ART_NAME="aer-shared-unit-${GITHUB_RUN_ID}-att-${GITHUB_RUN_ATTEMPT}"
+          echo "tested_commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tested_tree_sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=${ART_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Run shared deterministic test group once
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/shared
+          python3 -m pytest -q --junitxml=artifacts/shared/junit.xml
+          printf '{"groupId":"unit","verdict":"PASS","testedTreeSha":"%s","runId":"%s","attempt":%s}\n' \
+            "${{ steps.pin.outputs.tested_tree_sha }}" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" \
+            > artifacts/shared/shared-result.json
+
+      - name: Upload L1 shared evidence (attempt-scoped)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pin.outputs.artifact_name }}
+          path: artifacts/shared/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  aer-differential:
+    name: AER Independent Differential Acceptance
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      verdict: ${{ steps.aer_acceptance.outputs.verdict }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run AER Verify Acceptance Gate
+        id: aer_acceptance
+        uses: frank8ai/aer-verify-action@c75b4c0d62ad4da2eebabfe5b44e1883494b7940
+        env:
+          GIT_NO_REPLACE_OBJECTS: '1'
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          version: 'v0.2.3'
+          docker-image: 'python:3.12-slim'
+          evidence-path: 'artifacts/aer/acceptance-evidence.json'
+          brief-path: 'artifacts/aer/acceptance-brief.md'
+          contract-path: '.aer/acceptance/default.yml'
+
+      - name: Upload AER Acceptance Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aer-acceptance-evidence-${{ github.run_id }}-att-${{ github.run_attempt }}
+          path: artifacts/aer/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  ci-gate:
+    # Keep original CI Required Check name here
+    name: CI
+    needs: [shared-tests]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify shared computation and PR freshness (fail-closed)
+        env:
+          SHARED_RESULT: ${{ needs.shared-tests.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$SHARED_RESULT" != "success" ]; then
+            echo "::error::CI Gate FAIL-CLOSED: shared-tests result was '${SHARED_RESULT}' (never skipped-success)."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            LIVE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+            LIVE_STATE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
+            LIVE_HEAD="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("head") or {}).get("sha",""))')"
+            LIVE_BASE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("base") or {}).get("sha",""))')"
+            if [ "$LIVE_STATE" != "open" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD" ] || [ "$LIVE_BASE" != "$EXPECTED_BASE" ]; then
+              echo "::error::CI Gate STALE: PR state/head/base changed since workflow start."
+              exit 2
+            fi
+          fi
+          echo "CI Gate PASS (shared-tests executed once and PR freshness verified)."
+
+  aer-verify-gate:
+    # Keep original AER Verify Required Check name here
+    name: AER Verify
+    needs: [shared-tests, aer-differential]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify AER independent verdict, shared group, and PR freshness (fail-closed)
+        env:
+          SHARED_RESULT: ${{ needs.shared-tests.result }}
+          AER_RESULT: ${{ needs.aer-differential.result }}
+          AER_VERDICT: ${{ needs.aer-differential.outputs.verdict }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$SHARED_RESULT" != "success" ] || [ "$AER_RESULT" != "success" ] || [ "$AER_VERDICT" != "PASS" ]; then
+            echo "::error::AER Verify Gate FAIL-CLOSED: shared=${SHARED_RESULT}, aer=${AER_RESULT}, verdict=${AER_VERDICT}."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            LIVE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+            LIVE_STATE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
+            LIVE_HEAD="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("head") or {}).get("sha",""))')"
+            LIVE_BASE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("base") or {}).get("sha",""))')"
+            if [ "$LIVE_STATE" != "open" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD" ] || [ "$LIVE_BASE" != "$EXPECTED_BASE" ]; then
+              echo "::error::AER Verify Gate STALE: PR state/head/base changed since workflow start."
+              exit 2
+            fi
+          fi
+          echo "AER Verify Gate PASS (shared-tests + independent baseline/candidate verdict verified)."
