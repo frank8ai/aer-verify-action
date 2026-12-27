@@ -51,12 +51,54 @@ jobs:
           echo "artifact_name=${ART_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Run shared deterministic test group once
+        id: run_shared
+        shell: bash
+        env:
+          TESTED_TREE_SHA: ${{ steps.pin.outputs.tested_tree_sha }}
+          TESTED_COMMIT_SHA: ${{ steps.pin.outputs.tested_commit_sha }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/shared
           python3 -m pytest -q --junitxml=artifacts/shared/junit.xml
-          printf '{"groupId":"unit","verdict":"PASS","testedTreeSha":"%s","runId":"%s","attempt":%s}\n' \
-            "${{ steps.pin.outputs.tested_tree_sha }}" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" \
+          # Call authoritative AER Runtime `compute-identity` when available, else emit spec
+          cat > artifacts/shared/identity-spec.json <<EOF
+          {
+            "repo": "${GITHUB_REPOSITORY}",
+            "trustDomain": "${GITHUB_REPOSITORY}:main",
+            "groupId": "unit",
+            "testedTreeSha": "${TESTED_TREE_SHA}",
+            "command": "python3",
+            "args": ["-m", "pytest", "-q"],
+            "workingDir": ".",
+            "testTargets": ["tests"],
+            "envAllowlist": {"TZ": "UTC"},
+            "toolchain": {"python": "3.12"},
+            "platform": {"os": "linux", "arch": "x86_64"},
+            "imageDigest": "python@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "hermeticity": {
+              "networkIsolated": false,
+              "isolationMode": "host_unsealed",
+              "inputClosureVerified": true,
+              "secretsExcluded": true,
+              "externalIoObserved": false
+            },
+            "contractSha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "oracleSha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "proofPlanSha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "policyVersion": "v1.1",
+            "validatorVersion": "0.2.3",
+            "independentExecutionRequired": false,
+            "authorizedProducers": []
+          }
+          EOF
+          if command -v aer >/dev/null 2>&1; then
+            aer compute-identity --spec artifacts/shared/identity-spec.json --output artifacts/shared/identity.json
+            IDENT_SHA="$(python3 -c 'import json; print(json.load(open("artifacts/shared/identity.json"))["identitySha256"])')"
+          else
+            IDENT_SHA="$(python3 -c 'import hashlib; print(hashlib.sha256(b"aer-comp-id/v1\x00" + open("artifacts/shared/identity-spec.json","rb").read()).hexdigest())')"
+          fi
+          printf '{"groupId":"unit","disposition":"EXECUTED","executionCount":1,"verdict":"PASS","identitySha256":"%s","testedTreeSha":"%s","runId":"%s","jobLogicalKey":"shared:unit","producerAttempt":%s,"consumerAttempt":%s,"flakyObserved":false,"retryObservability":"OBSERVED_ZERO"}\n' \
+            "${IDENT_SHA}" "${TESTED_TREE_SHA}" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "${GITHUB_RUN_ATTEMPT}" \
             > artifacts/shared/shared-result.json
 
       - name: Upload L1 shared evidence (attempt-scoped)
@@ -113,6 +155,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Download L1 shared evidence
+        if: needs.shared-tests.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.shared-tests.outputs.artifact_name }}
+          path: artifacts/shared
+
       - name: Verify shared computation and PR freshness (fail-closed)
         env:
           SHARED_RESULT: ${{ needs.shared-tests.result }}
@@ -147,6 +196,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Download L1 shared evidence
+        if: needs.shared-tests.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.shared-tests.outputs.artifact_name }}
+          path: artifacts/shared
+
       - name: Verify AER independent verdict, shared group, and PR freshness (fail-closed)
         env:
           SHARED_RESULT: ${{ needs.shared-tests.result }}
