@@ -64,6 +64,15 @@ produced by hashing the same binary and carried no signature, certificate or
 transparency-log entry. It has been removed rather than kept as a warning, because a
 green "Verified Sigstore bundle" line that verifies nothing is worse than no line.
 
+## Single-DAG Incremental Verification Template (AV03)
+
+To eliminate duplicate CI/AER test computation while preserving separate Required Check names (`CI` and `AER Verify`), independent baseline/candidate differential acceptance, and fail-closed PR freshness checks, copy [`templates/aer-unified-verify.yml`](templates/aer-unified-verify.yml) into `.github/workflows/`:
+
+- Executes shared deterministic unit tests **once** (`shared-tests`), uploading attempt-scoped evidence with `retention-days: 7`.
+- Runs independent differential acceptance (`aer-differential`) via pinned `frank8ai/aer-verify-action`.
+- Uses two lightweight top-level named Gate jobs (`ci-gate`, `aer-verify-gate`) with `if: always()` so upstream failure, skip, cancellation, or stale PR head/base never becomes skipped-success.
+- Enforces Supplement E concurrency (`${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}`, `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`) so consecutive `main` pushes are never evicted.
+
 ## Development
 
 `validate_evidence.py` and `tests/test_evidence_admissibility.py` are mirrored from
