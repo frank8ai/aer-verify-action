@@ -1,0 +1,101 @@
+name: 'AER Fail-Closed Gate'
+description: 'Consume shared L1 evidence, verify independent AER obligations, and check live PR freshness without duplicate test execution.'
+author: 'AER Team'
+
+inputs:
+  gate-name:
+    description: 'Human-readable gate name (e.g. CI or AER Verify)'
+    required: false
+    default: 'CI'
+  shared-result:
+    description: 'needs.shared-tests.result'
+    required: true
+  artifact-name:
+    description: 'Shared L1 artifact name produced by shared-run'
+    required: true
+  expected-identity:
+    description: 'Expected 64-hex computation identity SHA-256'
+    required: true
+  expected-tree:
+    description: 'Expected Git tree SHA'
+    required: true
+  require-aer:
+    description: 'Set true for AER Verify Gate to require independent AER job success'
+    required: false
+    default: 'false'
+  aer-result:
+    description: 'needs.aer-differential.result (when require-aer=true)'
+    required: false
+    default: ''
+  aer-verdict:
+    description: 'Optional needs.aer-differential.outputs.verdict (must be PASS when provided)'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Download L1 shared evidence
+      if: inputs.shared-result == 'success'
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: artifacts/shared
+
+    - name: Reconcile obligations and PR freshness (fail-closed)
+      shell: bash
+      env:
+        GATE_NAME: ${{ inputs.gate-name }}
+        SHARED_RESULT: ${{ inputs.shared-result }}
+        EXPECTED_IDENTITY: ${{ inputs.expected-identity }}
+        EXPECTED_TREE: ${{ inputs.expected-tree }}
+        REQUIRE_AER: ${{ inputs.require-aer }}
+        AER_RESULT: ${{ inputs.aer-result }}
+        AER_VERDICT: ${{ inputs.aer-verdict }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [ "$SHARED_RESULT" != "success" ]; then
+          echo "::error::${GATE_NAME} FAIL-CLOSED: shared-tests=${SHARED_RESULT} (never skipped-success)."
+          exit 1
+        fi
+        if [ "$REQUIRE_AER" = "true" ]; then
+          if [ "$AER_RESULT" != "success" ]; then
+            echo "::error::${GATE_NAME} FAIL-CLOSED: aer-differential=${AER_RESULT}."
+            exit 1
+          fi
+          if [ -n "$AER_VERDICT" ] && [ "$AER_VERDICT" != "PASS" ]; then
+            echo "::error::${GATE_NAME} FAIL-CLOSED: aer verdict=${AER_VERDICT}."
+            exit 1
+          fi
+        fi
+
+        python3 - <<'PY'
+        import json, os, sys
+        p = "artifacts/shared/shared-result.json"
+        if not os.path.isfile(p):
+            print("::error::Shared L1 evidence file missing.", file=sys.stderr)
+            raise SystemExit(2)
+        ev = json.load(open(p, encoding="utf-8"))
+        assert ev.get("verdict") == "PASS", ev
+        assert ev.get("executionCount") == 1, ev
+        assert ev.get("identitySha256") == os.environ["EXPECTED_IDENTITY"], ev
+        assert ev.get("testedTreeSha") == os.environ["EXPECTED_TREE"], ev
+        assert ev.get("runId") == os.environ["GITHUB_RUN_ID"], ev
+        print(f"{os.environ['GATE_NAME']} CONSUMED_L1_EVIDENCE group={ev['groupId']} exec_count={ev['executionCount']} identity={ev['identitySha256'][:16]}")
+        PY
+
+        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+          LIVE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          LIVE_STATE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
+          LIVE_HEAD="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("head") or {}).get("sha",""))')"
+          LIVE_BASE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("base") or {}).get("sha",""))')"
+          if [ "$LIVE_STATE" != "open" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD" ] || [ "$LIVE_BASE" != "$EXPECTED_BASE" ]; then
+            echo "::error::${GATE_NAME} STALE: PR state/head/base changed since workflow start."
+            exit 2
+          fi
+        fi

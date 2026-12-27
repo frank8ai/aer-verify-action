@@ -64,14 +64,13 @@ produced by hashing the same binary and carried no signature, certificate or
 transparency-log entry. It has been removed rather than kept as a warning, because a
 green "Verified Sigstore bundle" line that verifies nothing is worse than no line.
 
-## Single-DAG Incremental Verification Template (AV03)
+## Single-DAG Incremental Verification Template (Zero-Friction Onboarding)
 
-To eliminate duplicate CI/AER test computation while preserving separate Required Check names (`CI` and `AER Verify`), independent baseline/candidate differential acceptance, and fail-closed PR freshness checks, copy [`templates/aer-unified-verify.yml`](templates/aer-unified-verify.yml) into `.github/workflows/`:
+Copy [`templates/aer-unified-verify.yml`](templates/aer-unified-verify.yml) once into `.github/workflows/` and edit **only `test-command`** (and optional `docker-image`). All computation identity, artifact retention (`7d`), fail-closed reconciliation, and PR freshness logic live inside `frank8ai/aer-verify-action/shared-run` and `frank8ai/aer-verify-action/gate` and upgrade automatically with the Action version:
 
-- Executes shared deterministic unit tests **once** (`shared-tests`), uploading attempt-scoped evidence with `retention-days: 7`.
-- Runs independent differential acceptance (`aer-differential`) via pinned `frank8ai/aer-verify-action`.
-- Uses two lightweight top-level named Gate jobs (`ci-gate`, `aer-verify-gate`) with `if: always()` so upstream failure, skip, cancellation, or stale PR head/base never becomes skipped-success.
-- Enforces Supplement E concurrency (`${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}`, `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`) so consecutive `main` pushes are never evicted.
+- `frank8ai/aer-verify-action/shared-run`: executes shared deterministic tests **once**, computes authoritative identity, and uploads attempt-scoped L1 evidence (`retention-days: 7`).
+- `frank8ai/aer-verify-action`: runs independent baseline/candidate differential acceptance.
+- `frank8ai/aer-verify-action/gate`: powers the two top-level named Gate jobs (`CI`, `AER Verify`) with `if: always()` fail-closed checks and live PR freshness verification — zero `checks: write`, zero custom scripts in consumer repos.
 
 ## Development
 

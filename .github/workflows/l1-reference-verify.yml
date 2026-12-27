@@ -1,10 +1,6 @@
 name: L1 Reference Single-DAG Verify
 
-# Live GitHub Actions Reference Project Proof (AV03 / AV04):
-# - Proves equivalent deterministic test group executes ONCE (`shared-tests`).
-# - Preserves independent obligations (`action-contract-audit`) and separate
-#   top-level Required Check names (`CI` and `AER Verify`).
-# - Exercises fail-closed evidence admissibility & PR freshness checks.
+# Live GitHub Actions proof using the zero-friction `./shared-run` & `./gate` sub-actions.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -29,88 +25,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      tested_commit_sha: ${{ steps.pin.outputs.tested_commit_sha }}
-      tested_tree_sha: ${{ steps.pin.outputs.tested_tree_sha }}
-      identity_sha256: ${{ steps.run_shared.outputs.identity_sha256 }}
-      artifact_name: ${{ steps.pin.outputs.artifact_name }}
+      tested_tree_sha: ${{ steps.shared.outputs.tested-tree-sha }}
+      identity_sha256: ${{ steps.shared.outputs.identity-sha256 }}
+      artifact_name: ${{ steps.shared.outputs.artifact-name }}
     steps:
-      - name: Checkout fixed commit
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -q pyyaml
+      - id: shared
+        uses: ./shared-run
         with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install minimal test dependency
-        run: python3 -m pip install -q pyyaml
-
-      - name: Record exact commit and tree SHA
-        id: pin
-        shell: bash
-        run: |
-          set -euo pipefail
-          COMMIT_SHA="$(git rev-parse HEAD)"
-          TREE_SHA="$(git rev-parse HEAD^{tree})"
-          ART_NAME="aer-shared-unit-${GITHUB_RUN_ID}-att-${GITHUB_RUN_ATTEMPT}"
-          echo "tested_commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "tested_tree_sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=${ART_NAME}" >> "$GITHUB_OUTPUT"
-
-      - name: Execute shared deterministic test group ONCE
-        id: run_shared
-        shell: bash
-        env:
-          TESTED_TREE_SHA: ${{ steps.pin.outputs.tested_tree_sha }}
-          TESTED_COMMIT_SHA: ${{ steps.pin.outputs.tested_commit_sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts/shared
-          python3 -m unittest discover -s tests -p "test_*.py" -v | tee artifacts/shared/test.log
-          python3 - <<'PY'
-          import hashlib, json, os
-          payload = {
-              "schemaVersion": "aer-computation-identity/v1",
-              "groupId": "unit",
-              "repo": os.environ["GITHUB_REPOSITORY"],
-              "testedTreeSha": os.environ["TESTED_TREE_SHA"],
-              "testedCommitSha": os.environ["TESTED_COMMIT_SHA"],
-              "command": "python3 -m unittest discover -s tests -p test_*.py -v",
-          }
-          raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-          ident = hashlib.sha256(b"aer-comp-id/v1\x00" + raw).hexdigest()
-          ledger_entry = {
-              "groupId": "unit",
-              "disposition": "EXECUTED",
-              "executionCount": 1,
-              "identitySha256": ident,
-              "runId": os.environ["GITHUB_RUN_ID"],
-              "jobLogicalKey": "shared:unit",
-              "producerAttempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "consumerAttempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "testedTreeSha": os.environ["TESTED_TREE_SHA"],
-              "flakyObserved": False,
-              "retryObservability": "OBSERVED_ZERO",
-              "verdict": "PASS",
-          }
-          with open("artifacts/shared/shared-result.json", "w", encoding="utf-8") as fh:
-              json.dump(ledger_entry, fh, indent=2, sort_keys=True)
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"identity_sha256={ident}\n")
-          print(f"SHARED_UNIT_EXECUTED_ONCE identity={ident} tree={os.environ['TESTED_TREE_SHA']}")
-          PY
-
-      - name: Upload attempt-scoped L1 shared evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.pin.outputs.artifact_name }}
-          path: artifacts/shared/
+          group-id: unit
+          test-command: 'python3 -m unittest discover -s tests -p "test_*.py" -v'
           retention-days: 7
-          if-no-files-found: ignore
 
   action-contract-audit:
     name: AER Independent Contract & Fail-Closed Audit
@@ -118,16 +47,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - name: Verify fail-closed rejection on forged PASS & missing evidence
         shell: bash
         run: |
@@ -155,50 +78,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Download L1 shared evidence
-        if: needs.shared-tests.result == 'success'
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: ./gate
         with:
-          name: ${{ needs.shared-tests.outputs.artifact_name }}
-          path: artifacts/shared
-
-      - name: Reconcile CI Gate (fail-closed, zero duplicate execution)
-        shell: bash
-        env:
-          SHARED_RESULT: ${{ needs.shared-tests.result }}
-          EXPECTED_IDENTITY: ${{ needs.shared-tests.outputs.identity_sha256 }}
-          EXPECTED_TREE: ${{ needs.shared-tests.outputs.tested_tree_sha }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
-          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [ "$SHARED_RESULT" != "success" ]; then
-            echo "::error::CI Gate FAIL-CLOSED: shared-tests=${SHARED_RESULT}"
-            exit 1
-          fi
-          python3 - <<'PY'
-          import json, os
-          ev = json.load(open("artifacts/shared/shared-result.json", encoding="utf-8"))
-          assert ev["verdict"] == "PASS", ev
-          assert ev["executionCount"] == 1, ev
-          assert ev["identitySha256"] == os.environ["EXPECTED_IDENTITY"], ev
-          assert ev["testedTreeSha"] == os.environ["EXPECTED_TREE"], ev
-          assert ev["runId"] == os.environ["GITHUB_RUN_ID"], ev
-          print(f"CI_GATE_CONSUMED_L1_EVIDENCE group={ev['groupId']} exec_count={ev['executionCount']} identity={ev['identitySha256'][:16]}")
-          PY
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
-            LIVE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
-            LIVE_STATE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
-            LIVE_HEAD="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("head") or {}).get("sha",""))')"
-            LIVE_BASE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("base") or {}).get("sha",""))')"
-            if [ "$LIVE_STATE" != "open" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD" ] || [ "$LIVE_BASE" != "$EXPECTED_BASE" ]; then
-              echo "::error::CI Gate STALE: PR head/base/state changed."
-              exit 2
-            fi
-          fi
+          gate-name: CI
+          shared-result: ${{ needs.shared-tests.result }}
+          artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
+          expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
+          expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
 
   aer-verify-gate:
     name: AER Verify
@@ -207,48 +95,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Download L1 shared evidence
-        if: needs.shared-tests.result == 'success'
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: ./gate
         with:
-          name: ${{ needs.shared-tests.outputs.artifact_name }}
-          path: artifacts/shared
-
-      - name: Reconcile AER Verify Gate (shared L1 + independent audit)
-        shell: bash
-        env:
-          SHARED_RESULT: ${{ needs.shared-tests.result }}
-          AUDIT_RESULT: ${{ needs.action-contract-audit.result }}
-          EXPECTED_IDENTITY: ${{ needs.shared-tests.outputs.identity_sha256 }}
-          EXPECTED_TREE: ${{ needs.shared-tests.outputs.tested_tree_sha }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
-          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [ "$SHARED_RESULT" != "success" ] || [ "$AUDIT_RESULT" != "success" ]; then
-            echo "::error::AER Verify Gate FAIL-CLOSED: shared=${SHARED_RESULT}, audit=${AUDIT_RESULT}"
-            exit 1
-          fi
-          python3 - <<'PY'
-          import json, os
-          ev = json.load(open("artifacts/shared/shared-result.json", encoding="utf-8"))
-          assert ev["verdict"] == "PASS", ev
-          assert ev["executionCount"] == 1, ev
-          assert ev["identitySha256"] == os.environ["EXPECTED_IDENTITY"], ev
-          assert ev["testedTreeSha"] == os.environ["EXPECTED_TREE"], ev
-          assert ev["runId"] == os.environ["GITHUB_RUN_ID"], ev
-          print(f"AER_VERIFY_GATE_CONSUMED_L1_EVIDENCE group={ev['groupId']} exec_count={ev['executionCount']} identity={ev['identitySha256'][:16]}")
-          PY
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
-            LIVE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
-            LIVE_STATE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
-            LIVE_HEAD="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("head") or {}).get("sha",""))')"
-            LIVE_BASE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("base") or {}).get("sha",""))')"
-            if [ "$LIVE_STATE" != "open" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD" ] || [ "$LIVE_BASE" != "$EXPECTED_BASE" ]; then
-              echo "::error::AER Verify Gate STALE: PR head/base/state changed."
-              exit 2
-            fi
-          fi
+          gate-name: AER Verify
+          shared-result: ${{ needs.shared-tests.result }}
+          artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
+          expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
+          expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          require-aer: 'true'
+          aer-result: ${{ needs.action-contract-audit.result }}

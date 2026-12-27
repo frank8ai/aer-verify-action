@@ -1,0 +1,145 @@
+name: 'AER Shared Deterministic Run'
+description: 'Execute a shared deterministic test group once, compute authoritative identity, and upload attempt-scoped L1 evidence.'
+author: 'AER Team'
+
+inputs:
+  group-id:
+    description: 'Stable computation group identifier (e.g. unit, contract)'
+    required: false
+    default: 'unit'
+  test-command:
+    description: 'Deterministic test command to execute once'
+    required: true
+  retention-days:
+    description: 'Artifact retention days (V1.1 cap: 7)'
+    required: false
+    default: '7'
+
+outputs:
+  tested-commit-sha:
+    description: 'Exact tested commit SHA'
+    value: ${{ steps.pin.outputs.tested_commit_sha }}
+  tested-tree-sha:
+    description: 'Exact tested Git tree SHA'
+    value: ${{ steps.pin.outputs.tested_tree_sha }}
+  identity-sha256:
+    description: '64-hex computation identity SHA-256'
+    value: ${{ steps.run_shared.outputs.identity_sha256 }}
+  artifact-name:
+    description: 'Attempt-scoped L1 shared artifact name'
+    value: ${{ steps.pin.outputs.artifact_name }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Pin exact commit and tree SHA
+      id: pin
+      shell: bash
+      env:
+        GROUP_ID: ${{ inputs.group-id }}
+      run: |
+        set -euo pipefail
+        COMMIT_SHA="$(git rev-parse HEAD)"
+        TREE_SHA="$(git rev-parse HEAD^{tree})"
+        ART_NAME="aer-shared-${GROUP_ID}-${GITHUB_RUN_ID}-att-${GITHUB_RUN_ATTEMPT}"
+        echo "tested_commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+        echo "tested_tree_sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
+        echo "artifact_name=${ART_NAME}" >> "$GITHUB_OUTPUT"
+
+    - name: Execute shared deterministic test group once
+      id: run_shared
+      shell: bash
+      env:
+        GROUP_ID: ${{ inputs.group-id }}
+        TEST_COMMAND: ${{ inputs.test-command }}
+        TESTED_TREE_SHA: ${{ steps.pin.outputs.tested_tree_sha }}
+        TESTED_COMMIT_SHA: ${{ steps.pin.outputs.tested_commit_sha }}
+      run: |
+        set -euo pipefail
+        mkdir -p artifacts/shared
+        bash -euo pipefail -c "$TEST_COMMAND" | tee artifacts/shared/test.log
+        python3 - <<'PY'
+        import hashlib, json, os, shutil, subprocess
+
+        group_id = os.environ["GROUP_ID"]
+        tree_sha = os.environ["TESTED_TREE_SHA"]
+        commit_sha = os.environ["TESTED_COMMIT_SHA"]
+        cmd = os.environ["TEST_COMMAND"]
+        repo = os.environ["GITHUB_REPOSITORY"]
+        run_id = os.environ["GITHUB_RUN_ID"]
+        attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+
+        spec = {
+            "repo": repo,
+            "trustDomain": f"{repo}:main",
+            "groupId": group_id,
+            "testedTreeSha": tree_sha,
+            "command": cmd,
+            "args": [],
+            "workingDir": ".",
+            "testTargets": ["tests"],
+            "envAllowlist": {"TZ": "UTC"},
+            "toolchain": {"python": "3.12"},
+            "platform": {"os": "linux", "arch": "x86_64"},
+            "imageDigest": "host@sha256:" + "0" * 64,
+            "hermeticity": {
+                "networkIsolated": False,
+                "isolationMode": "host_unsealed",
+                "inputClosureVerified": True,
+                "secretsExcluded": True,
+                "externalIoObserved": False,
+            },
+            "contractSha256": "sha256:" + "0" * 64,
+            "oracleSha256": "sha256:" + "0" * 64,
+            "proofPlanSha256": "sha256:" + "0" * 64,
+            "policyVersion": "v1.1",
+            "validatorVersion": "0.2.3",
+            "independentExecutionRequired": False,
+            "authorizedProducers": [],
+        }
+        with open("artifacts/shared/identity-spec.json", "w", encoding="utf-8") as fh:
+            json.dump(spec, fh, indent=2, sort_keys=True)
+
+        ident = ""
+        if shutil.which("aer"):
+            proc = subprocess.run(
+                ["aer", "compute-identity", "--spec", "artifacts/shared/identity-spec.json"],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0:
+                ident = json.loads(proc.stdout)["identitySha256"]
+        if not ident:
+            raw = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ident = hashlib.sha256(b"aer-comp-id/v1\x00" + raw).hexdigest()
+
+        ledger_entry = {
+            "groupId": group_id,
+            "disposition": "EXECUTED",
+            "executionCount": 1,
+            "verdict": "PASS",
+            "identitySha256": ident,
+            "testedTreeSha": tree_sha,
+            "testedCommitSha": commit_sha,
+            "runId": run_id,
+            "jobLogicalKey": f"shared:{group_id}",
+            "producerAttempt": attempt,
+            "consumerAttempt": attempt,
+            "flakyObserved": False,
+            "retryObservability": "OBSERVED_ZERO",
+        }
+        with open("artifacts/shared/shared-result.json", "w", encoding="utf-8") as fh:
+            json.dump(ledger_entry, fh, indent=2, sort_keys=True)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"identity_sha256={ident}\n")
+        print(f"AER_SHARED_EXECUTED_ONCE group={group_id} identity={ident[:16]} tree={tree_sha[:12]}")
+        PY
+
+    - name: Upload attempt-scoped L1 shared evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.pin.outputs.artifact_name }}
+        path: artifacts/shared/
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ignore

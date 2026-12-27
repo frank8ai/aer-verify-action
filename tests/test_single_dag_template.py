@@ -45,8 +45,13 @@ class SingleDagTemplateTests(unittest.TestCase):
             self.assertIn("always()", gate_if)
 
         self.assertIn("retention-days: 7", self.raw)
-        self.assertIn("pull_request.head.sha", self.raw)
-        self.assertIn("pull_request.base.sha", self.raw)
+        gate_action = (REPO_ROOT / "gate" / "action.yml").read_text(encoding="utf-8")
+        shared_action = (REPO_ROOT / "shared-run" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("pull_request.head.sha", gate_action)
+        self.assertIn("pull_request.base.sha", gate_action)
+        self.assertIn("executionCount", shared_action)
+        self.assertIsInstance(yaml.safe_load(gate_action), dict)
+        self.assertIsInstance(yaml.safe_load(shared_action), dict)
 
 
 if __name__ == "__main__":
