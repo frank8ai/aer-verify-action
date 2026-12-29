@@ -30,6 +30,10 @@ inputs:
     description: 'Explicit observed retry state (OBSERVED_ZERO, OBSERVED_NONZERO, UNKNOWN)'
     required: false
     default: 'UNKNOWN'
+  require-runtime:
+    description: 'Fail closed if authoritative aer runtime is unavailable for compute-identity'
+    required: false
+    default: 'true'
 
 outputs:
   tested-commit-sha:
@@ -81,6 +85,7 @@ runs:
         IMAGE_DIGEST: ${{ inputs.image-digest }}
         RUNTIME_VERSION: ${{ inputs.runtime-version }}
         RETRY_OBSERVABILITY: ${{ inputs.retry-observability }}
+        REQUIRE_RUNTIME: ${{ inputs.require-runtime }}
       run: |
         set -euo pipefail
         mkdir -p artifacts/shared
@@ -91,7 +96,7 @@ runs:
         export TEST_EXIT
 
         python3 - <<'PY'
-        import hashlib, json, os, pathlib, platform, shutil, subprocess
+        import hashlib, json, os, pathlib, platform, shutil, subprocess, sys
 
         group_id = os.environ["GROUP_ID"]
         tree_sha = os.environ["TESTED_TREE_SHA"]
@@ -138,9 +143,22 @@ runs:
         working_tree_clean = (wt_proc.returncode == 0 and wt_proc.stdout.strip() == "")
 
         # Observe actual validator version from installed Runtime when available.
+        aer_cmd = None
+        if shutil.which("aer"):
+            aer_cmd = ["aer"]
+        else:
+            probe = subprocess.run(
+                ["python3", "-m", "aer", "--version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0:
+                aer_cmd = ["python3", "-m", "aer"]
+
         validator_version = runtime_version
-        if not validator_version and shutil.which("aer"):
-            ver_proc = subprocess.run(["aer", "--version"], capture_output=True, text=True, check=False)
+        if not validator_version and aer_cmd is not None:
+            ver_proc = subprocess.run(aer_cmd + ["--version"], capture_output=True, text=True, check=False)
             if ver_proc.returncode == 0:
                 try:
                     ver_doc = json.loads(ver_proc.stdout)
@@ -194,13 +212,13 @@ runs:
             json.dump(spec, fh, indent=2, sort_keys=True)
 
         # Runtime is the SOLE authoritative computation identity implementation.
-        # No independent fallback hash is computed here; if Runtime is unavailable
-        # or fails, consumers safely fall back to full independent verification.
+        # No independent fallback hash is computed here.
         ident = ""
         identity_status = "UNAVAILABLE_FALLBACK_FULL"
-        if shutil.which("aer"):
+        require_runtime = os.environ.get("REQUIRE_RUNTIME", "true").strip().lower() == "true"
+        if aer_cmd is not None:
             proc = subprocess.run(
-                ["aer", "compute-identity", "--spec", "artifacts/shared/identity-spec.json"],
+                aer_cmd + ["compute-identity", "--spec", "artifacts/shared/identity-spec.json"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -214,7 +232,10 @@ runs:
                 except Exception:
                     pass
             else:
-                print(f"::warning::aer compute-identity failed (exit={proc.returncode}); falling back to full verification.")
+                print(f"::warning::aer compute-identity failed (exit={proc.returncode}): {proc.stderr.strip()}")
+        elif require_runtime:
+            print("::error::Authoritative aer runtime (CLI or python3 -m aer) is required for shared-run identity generation.", file=sys.stderr)
+            raise SystemExit(2)
 
         verdict = "PASS" if test_exit == 0 else "FAIL"
         log_path = pathlib.Path("artifacts/shared/test.log")
@@ -251,6 +272,9 @@ runs:
         )
         if test_exit != 0:
             raise SystemExit(test_exit)
+        if require_runtime and identity_status != "AUTHORITATIVE":
+            print("::error::Authoritative identitySha256 was not produced; refusing to emit empty identity.", file=sys.stderr)
+            raise SystemExit(2)
         PY
 
     - name: Upload attempt-scoped L1 shared evidence

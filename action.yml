@@ -4,13 +4,25 @@ author: 'AER Team'
 
 inputs:
   version:
-    description: 'Exact AER Verify runtime version release tag with published assets'
+    description: 'Exact AER Verify runtime version release tag with published assets (B5: replace v0.2.4-rc.1 once synchronized RC containing aer-runtime#331 is published)'
     required: false
     default: 'v0.2.4-rc.1'
   release-repo:
     description: 'GitHub repository hosting compiled aer release assets'
     required: false
     default: 'frank8ai/aer-verify-action'
+  shared-evidence-path:
+    description: 'Optional L1 shared evidence JSON path passed through to aer accept --shared-evidence'
+    required: false
+    default: ''
+  run-id:
+    description: 'Optional GitHub Actions run ID passed through to aer accept --run-id'
+    required: false
+    default: ''
+  consumer-attempt:
+    description: 'Optional GitHub Actions consumer attempt passed through to aer accept --consumer-attempt'
+    required: false
+    default: ''
   contract-path:
     description: 'Path to trusted acceptance contract relative to repository root (defaults to searching .aer/acceptance/*.yml)'
     required: false
@@ -114,6 +126,9 @@ runs:
         INPUT_EVIDENCE_PATH: ${{ inputs.evidence-path }}
         INPUT_BRIEF_PATH: ${{ inputs.brief-path }}
         INPUT_ONBOARDING: ${{ inputs.onboarding }}
+        INPUT_SHARED_EVIDENCE_PATH: ${{ inputs.shared-evidence-path }}
+        INPUT_RUN_ID: ${{ inputs.run-id }}
+        INPUT_CONSUMER_ATTEMPT: ${{ inputs.consumer-attempt }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         ACTION_PATH: ${{ github.action_path }}
@@ -182,6 +197,18 @@ runs:
           } > "$BRIEF"
           EXIT_CODE=0
         else
+          SHARED_ARGS=()
+          if [ -n "$INPUT_SHARED_EVIDENCE_PATH" ]; then
+            SHARED_ARGS+=(--shared-evidence "$INPUT_SHARED_EVIDENCE_PATH")
+            EFFECTIVE_RUN_ID="${INPUT_RUN_ID:-${GITHUB_RUN_ID:-}}"
+            EFFECTIVE_ATTEMPT="${INPUT_CONSUMER_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-}}"
+            if [ -n "$EFFECTIVE_RUN_ID" ]; then
+              SHARED_ARGS+=(--run-id "$EFFECTIVE_RUN_ID")
+            fi
+            if [ -n "$EFFECTIVE_ATTEMPT" ]; then
+              SHARED_ARGS+=(--consumer-attempt "$EFFECTIVE_ATTEMPT")
+            fi
+          fi
           # Run AER in customer_code_mode with Docker sandbox driver
           set +e
           aer accept \
@@ -189,6 +216,7 @@ runs:
             --base "$BASE_SHA" \
             --candidate "$HEAD_SHA" \
             "${CONTRACT_ARGS[@]}" \
+            "${SHARED_ARGS[@]}" \
             --sandbox-driver docker \
             --customer-code \
             --docker-image "$INPUT_DOCKER_IMAGE" \

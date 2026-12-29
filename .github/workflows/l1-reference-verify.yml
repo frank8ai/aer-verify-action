@@ -36,6 +36,8 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: python3 -m pip install -q pyyaml
+      - name: Install authoritative aer runtime from PR #331 controlled SHA
+        run: python3 -m pip install -q "git+https://github.com/aer-runtime/aer-runtime.git@f404da19cde35222e8662f36bf6ed8eb92656bf5"
       - id: shared
         uses: ./shared-run
         with:
@@ -48,12 +50,15 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      aer_producer_attempt: ${{ steps.audit.outputs.aer_producer_attempt }}
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Verify fail-closed rejection on forged PASS & missing evidence
+      - id: audit
+        name: Verify fail-closed rejection on forged PASS & missing evidence
         shell: bash
         run: |
           set -euo pipefail
@@ -71,6 +76,7 @@ jobs:
           set -e
           test "$RC_CRASH" -eq 2
           test "$RC_MISSING" -eq 2
+          echo "aer_producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           echo "FAIL_CLOSED_AUDIT_PASS (crashed_exit=$RC_CRASH, missing_exit=$RC_MISSING)"
 
   ci-gate:
@@ -82,6 +88,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install authoritative aer runtime from PR #331 controlled SHA
+        run: python3 -m pip install -q "git+https://github.com/aer-runtime/aer-runtime.git@f404da19cde35222e8662f36bf6ed8eb92656bf5"
       - uses: ./gate
         with:
           gate-name: CI
@@ -100,6 +110,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install authoritative aer runtime from PR #331 controlled SHA
+        run: python3 -m pip install -q "git+https://github.com/aer-runtime/aer-runtime.git@f404da19cde35222e8662f36bf6ed8eb92656bf5"
       - uses: ./gate
         with:
           gate-name: AER Verify
@@ -110,3 +124,4 @@ jobs:
           producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
           require-aer: 'true'
           aer-result: ${{ needs.action-contract-audit.result }}
+          aer-producer-attempt: ${{ needs.action-contract-audit.outputs.aer_producer_attempt }}

@@ -76,7 +76,27 @@ class SingleDagTemplateTests(unittest.TestCase):
         self.assertIn("reconcile-obligations", gate_action)
         self.assertIn("producer-attempt:", gate_action)
         self.assertIn("consumer-attempt:", gate_action)
+        self.assertIn("aer-producer-attempt:", gate_action)
         self.assertIn("PRODUCER_ATTEMPT", gate_action)
+        # B6: missing aer runtime must fail closed, never silently skip reconcile-obligations
+        self.assertIn("authoritative aer runtime not available for reconcile-obligations", gate_action)
+        self.assertNotIn("aer binary not mounted", gate_action)
+
+    def test_action_passes_through_shared_evidence_flags(self) -> None:
+        # B7: action.yml must forward --shared-evidence / --run-id / --consumer-attempt to aer accept
+        root_action = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("shared-evidence-path:", root_action)
+        self.assertIn("--shared-evidence", root_action)
+        self.assertIn("--run-id", root_action)
+        self.assertIn("--consumer-attempt", root_action)
+        self.assertIn("B5:", root_action)
+
+    def test_shared_run_requires_authoritative_runtime(self) -> None:
+        # B4: shared-run must fail closed when authoritative aer runtime is absent
+        shared_action = (REPO_ROOT / "shared-run" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("require-runtime:", shared_action)
+        self.assertIn("Authoritative aer runtime", shared_action)
+        self.assertIn("refusing to emit empty identity", shared_action)
 
 
 if __name__ == "__main__":

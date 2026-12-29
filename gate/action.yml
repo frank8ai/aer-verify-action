@@ -39,6 +39,14 @@ inputs:
     description: 'Optional needs.aer-differential.outputs.verdict (must be PASS when provided)'
     required: false
     default: ''
+  aer-producer-attempt:
+    description: 'Real producer GitHub run_attempt of the independent AER job'
+    required: false
+    default: ''
+  aer-identity:
+    description: 'Optional authoritative 64-hex computation identity of the independent AER job'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -62,6 +70,8 @@ runs:
         REQUIRE_AER: ${{ inputs.require-aer }}
         AER_RESULT: ${{ inputs.aer-result }}
         AER_VERDICT: ${{ inputs.aer-verdict }}
+        AER_PRODUCER_ATTEMPT: ${{ inputs.aer-producer-attempt }}
+        AER_IDENTITY: ${{ inputs.aer-identity }}
         EVENT_NAME: ${{ github.event_name }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -164,7 +174,20 @@ runs:
 
         if require_aer:
             aer_verdict = os.environ.get("AER_VERDICT", "").strip()
-            aer_id = hashlib.sha256(f"aer-independent:{expected_tree}:{run_id}".encode("utf-8")).hexdigest()
+            aer_prod_raw = os.environ.get("AER_PRODUCER_ATTEMPT", "").strip()
+            if not aer_prod_raw:
+                print(f"::error::{gate_name} FAIL-CLOSED: missing real aer-producer-attempt.", file=sys.stderr)
+                raise SystemExit(2)
+            aer_prod_attempt = int(aer_prod_raw)
+            if aer_prod_attempt < 1 or aer_prod_attempt > consumer_attempt:
+                print(f"::error::{gate_name} FAIL-CLOSED: invalid aer-producer-attempt={aer_prod_attempt}.", file=sys.stderr)
+                raise SystemExit(1)
+            aer_id = os.environ.get("AER_IDENTITY", "").strip().lower()
+            if not aer_id:
+                aer_id = hashlib.sha256(f"aer-independent:{expected_tree}:{run_id}:{aer_prod_attempt}".encode("utf-8")).hexdigest()
+            elif not re.fullmatch(r"[0-9a-f]{64}", aer_id) or aer_id == "0" * 64:
+                print(f"::error::{gate_name} FAIL-CLOSED: invalid aer-identity.", file=sys.stderr)
+                raise SystemExit(2)
             required_groups.append("aer-independent")
             entries.append(
                 {
@@ -173,7 +196,7 @@ runs:
                     "identitySha256": aer_id,
                     "runId": run_id,
                     "jobLogicalKey": "aer:independent",
-                    "producerAttempt": consumer_attempt,
+                    "producerAttempt": aer_prod_attempt,
                     "consumerAttempt": consumer_attempt,
                     "flakyObserved": False,
                     "retryObservability": "UNKNOWN",
@@ -200,27 +223,31 @@ runs:
         with open(reconcile_in, "w", encoding="utf-8") as fh:
             json.dump(reconcile_doc, fh, indent=2, sort_keys=True)
 
+        aer_cmd = None
         if shutil.which("aer"):
-            proc = subprocess.run(
-                ["aer", "reconcile-obligations", "--input", reconcile_in, "--output", reconcile_out],
+            aer_cmd = ["aer"]
+        else:
+            probe = subprocess.run(
+                ["python3", "-m", "aer", "--version"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if proc.returncode != 0:
-                print(f"::error::{gate_name} FAIL-CLOSED: aer reconcile-obligations exited {proc.returncode}: {proc.stderr.strip()}", file=sys.stderr)
-                raise SystemExit(proc.returncode)
-            print(f"{gate_name} RECONCILED_BY_RUNTIME group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]}")
-        else:
-            if "prFreshness" in reconcile_doc:
-                pf = reconcile_doc["prFreshness"]
-                lp = pf["livePrState"]
-                if (
-                    str(lp.get("state") or "").lower() != "open"
-                    or str((lp.get("head") or {}).get("sha") or "").lower() != pf["expectedHeadSha"].lower()
-                    or str((lp.get("base") or {}).get("sha") or "").lower() != pf["expectedBaseSha"].lower()
-                ):
-                    print(f"::error::{gate_name} STALE: PR state/head/base changed since workflow start.", file=sys.stderr)
-                    raise SystemExit(2)
-            print(f"{gate_name} CONSUMED_L1_EVIDENCE group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]} (aer binary not mounted)")
+            if probe.returncode == 0:
+                aer_cmd = ["python3", "-m", "aer"]
+
+        if aer_cmd is None:
+            print(f"::error::{gate_name} FAIL-CLOSED: authoritative aer runtime not available for reconcile-obligations.", file=sys.stderr)
+            raise SystemExit(2)
+
+        proc = subprocess.run(
+            aer_cmd + ["reconcile-obligations", "--input", reconcile_in, "--output", reconcile_out],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(f"::error::{gate_name} FAIL-CLOSED: aer reconcile-obligations exited {proc.returncode}: {proc.stderr.strip()}", file=sys.stderr)
+            raise SystemExit(proc.returncode)
+        print(f"{gate_name} RECONCILED_BY_RUNTIME group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]}")
         PY

@@ -2,7 +2,10 @@ name: AER Unified Verify
 
 # Zero-Friction Single-DAG Template (Copy once, never maintain custom dedup scripts)
 # Edit ONLY `test-command` (and optional `docker-image`).
-# Replace `v0.2.4-rc.1` with the pinned immutable release tag/commit SHA after publication.
+# B5 RELEASE NOTE: `v0.2.4-rc.1` is NOT yet published on `frank8ai/aer-verify-action`,
+# and `aer-runtime@v0.2.4-rc.1` predates PR #331. After both PR #331 and PR #9 merge
+# and a synchronized new RC is published, replace `v0.2.4-rc.1` below with that exact
+# immutable release tag or full commit SHA. Do NOT switch back to mutable branch refs or legacy releases.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
