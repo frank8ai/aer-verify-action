@@ -1,0 +1,156 @@
+name: 'AER Cross-Commit Incremental Planner'
+description: 'Invoke authoritative AER Runtime plan-incremental (fail-closed Shadow/HOLD) without duplicating identity hashing.'
+author: 'AER Team'
+
+inputs:
+  manifest-path:
+    description: 'Path to repository verification obligations JSON manifest'
+    required: true
+  mode:
+    description: 'Incremental mode: off | shadow | enforce (default: shadow)'
+    required: false
+    default: 'shadow'
+  l2-trust-posture:
+    description: 'L2 trust posture: HOLD | TRUSTED_PRODUCER_VERIFIED (default: HOLD)'
+    required: false
+    default: 'HOLD'
+  base-sha:
+    description: 'Optional PR base commit SHA'
+    required: false
+    default: ''
+  head-sha:
+    description: 'Optional candidate commit SHA (defaults to git rev-parse HEAD)'
+    required: false
+    default: ''
+  previous-sha:
+    description: 'Optional previous commit SHA on the same PR'
+    required: false
+    default: ''
+  prior-evidence-path:
+    description: 'Optional JSON file with prior commit group verdicts and identities'
+    required: false
+    default: ''
+  force-full:
+    description: 'Force full verification for all groups (true/false)'
+    required: false
+    default: 'false'
+  output-path:
+    description: 'Output path for incremental plan JSON'
+    required: false
+    default: 'artifacts/aer/incremental-plan.json'
+  require-runtime:
+    description: 'Fail closed if authoritative aer runtime is unavailable'
+    required: false
+    default: 'true'
+
+outputs:
+  plan-path:
+    description: 'Path to generated incremental plan JSON'
+    value: ${{ steps.plan.outputs.plan_path }}
+  planned-execute-count:
+    description: 'Number of groups effectively scheduled to execute'
+    value: ${{ steps.plan.outputs.planned_execute_count }}
+  planned-reuse-count:
+    description: 'Number of groups effectively reused (0 under shadow or HOLD)'
+    value: ${{ steps.plan.outputs.planned_reuse_count }}
+  shadow-reusable-count:
+    description: 'Number of groups recommended REUSE_ELIGIBLE in shadow analysis'
+    value: ${{ steps.plan.outputs.shadow_reusable_count }}
+  mode:
+    description: 'Effective incremental mode'
+    value: ${{ steps.plan.outputs.mode }}
+  l2-trust-posture:
+    description: 'Effective L2 trust posture'
+    value: ${{ steps.plan.outputs.l2_trust_posture }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run authoritative AER incremental planner
+      id: plan
+      shell: bash
+      env:
+        MANIFEST_PATH: ${{ inputs.manifest-path }}
+        INC_MODE: ${{ inputs.mode }}
+        L2_TRUST_POSTURE: ${{ inputs.l2-trust-posture }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        PREVIOUS_SHA: ${{ inputs.previous-sha }}
+        PRIOR_EVIDENCE_PATH: ${{ inputs.prior-evidence-path }}
+        FORCE_FULL: ${{ inputs.force-full }}
+        OUTPUT_PATH: ${{ inputs.output-path }}
+        REQUIRE_RUNTIME: ${{ inputs.require-runtime }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$(dirname "$OUTPUT_PATH")"
+
+        python3 - <<'PY'
+        import json, os, shutil, subprocess, sys
+
+        aer_cmd = None
+        if shutil.which("aer"):
+            aer_cmd = ["aer"]
+        else:
+            probe = subprocess.run(["python3", "-m", "aer", "--version"], capture_output=True, text=True, check=False)
+            if probe.returncode == 0:
+                aer_cmd = ["python3", "-m", "aer"]
+
+        if aer_cmd is None:
+            print("::error::Authoritative aer runtime is required for plan-incremental (no fallback hash allowed).", file=sys.stderr)
+            raise SystemExit(2)
+
+        cmd = aer_cmd + [
+            "plan-incremental",
+            "--manifest", os.environ["MANIFEST_PATH"],
+            "--repo-dir", ".",
+            "--repo", os.environ.get("GITHUB_REPOSITORY", ""),
+            "--mode", os.environ.get("INC_MODE", "shadow"),
+            "--l2-trust-posture", os.environ.get("L2_TRUST_POSTURE", "HOLD"),
+            "--output", os.environ["OUTPUT_PATH"],
+        ]
+        if os.environ.get("BASE_SHA", "").strip():
+            cmd += ["--base-sha", os.environ["BASE_SHA"].strip()]
+        if os.environ.get("HEAD_SHA", "").strip():
+            cmd += ["--head-sha", os.environ["HEAD_SHA"].strip()]
+        if os.environ.get("PREVIOUS_SHA", "").strip():
+            cmd += ["--previous-sha", os.environ["PREVIOUS_SHA"].strip()]
+        if os.environ.get("PRIOR_EVIDENCE_PATH", "").strip():
+            cmd += ["--prior-evidence", os.environ["PRIOR_EVIDENCE_PATH"].strip()]
+        if os.environ.get("FORCE_FULL", "false").strip().lower() in ("1", "true", "yes"):
+            cmd += ["--force-full"]
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            print(f"::error::aer plan-incremental failed (exit={proc.returncode}): {proc.stderr.strip()}", file=sys.stderr)
+            raise SystemExit(proc.returncode)
+
+        plan = json.loads(open(os.environ["OUTPUT_PATH"], encoding="utf-8").read())
+        summary = plan["summary"]
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"plan_path={os.environ['OUTPUT_PATH']}\n")
+            fh.write(f"planned_execute_count={summary['plannedExecuteCount']}\n")
+            fh.write(f"planned_reuse_count={summary['plannedReuseCount']}\n")
+            fh.write(f"shadow_reusable_count={summary['shadowReusableCount']}\n")
+            fh.write(f"mode={plan['mode']}\n")
+            fh.write(f"l2_trust_posture={plan['l2TrustPosture']}\n")
+
+        step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+        if step_summary:
+            lines = [
+                "### AER Cross-Commit Incremental Plan",
+                f"- **Mode**: `{plan['mode']}` | **L2 Trust Posture**: `{plan['l2TrustPosture']}` | **Force Full**: `{plan['forceFull']}`",
+                f"- **Head SHA**: `{plan['headSha'][:12]}` | **Previous SHA**: `{(plan['previousSha'] or 'none')[:12]}`",
+                f"- **Counts**: Execute=`{summary['plannedExecuteCount']}` | Reuse=`{summary['plannedReuseCount']}` | Shadow Reusable=`{summary['shadowReusableCount']}` / `{summary['totalGroups']}`",
+                "",
+                "| Group | Required Check | Affected | Shadow Rec | Effective | Reason | Blocked By | Identity (16) |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+            for g in plan["groups"]:
+                lines.append(
+                    f"| `{g['groupId']}` | {g['requiredCheckName']} | `{g['affected']}` | "
+                    f"`{g['shadowRecommendation']}` | `{g['effectiveAction']}` | `{g['reason']}` | "
+                    f"`{g['reuseBlockedReason'] or '-'}` | `{g['identitySha256'][:16]}` |"
+                )
+            with open(step_summary, "a", encoding="utf-8") as sfh:
+                sfh.write("\n".join(lines) + "\n")
+        PY

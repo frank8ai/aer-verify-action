@@ -98,6 +98,18 @@ class SingleDagTemplateTests(unittest.TestCase):
         self.assertIn("Authoritative aer runtime", shared_action)
         self.assertIn("refusing to emit empty identity", shared_action)
 
+    def test_plan_incremental_action_uses_authoritative_runtime_and_shadow_hold_defaults(self) -> None:
+        plan_action_path = REPO_ROOT / "plan-incremental" / "action.yml"
+        self.assertTrue(plan_action_path.is_file())
+        raw = plan_action_path.read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc["inputs"]["mode"]["default"], "shadow")
+        self.assertEqual(doc["inputs"]["l2-trust-posture"]["default"], "HOLD")
+        self.assertIn("plan-incremental", raw)
+        self.assertIn("no fallback hash allowed", raw)
+        self.assertNotIn('b"aer-comp-id/v1\\x00"', raw)
+
 
 if __name__ == "__main__":
     unittest.main()
