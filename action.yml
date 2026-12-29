@@ -6,7 +6,11 @@ inputs:
   version:
     description: 'Exact AER Verify runtime version release tag with published assets'
     required: false
-    default: 'v0.2.3'
+    default: 'v0.2.4-rc.1'
+  release-repo:
+    description: 'GitHub repository hosting compiled aer release assets'
+    required: false
+    default: 'frank8ai/aer-verify-action'
   contract-path:
     description: 'Path to trusted acceptance contract relative to repository root (defaults to searching .aer/acceptance/*.yml)'
     required: false
@@ -44,6 +48,7 @@ runs:
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        INPUT_RELEASE_REPO: ${{ inputs.release-repo }}
       run: |
         set -euo pipefail
 
@@ -71,7 +76,7 @@ runs:
 
         echo "Downloading AER Verify standalone runtime ${TAG}..."
 
-        REPO="frank8ai/aer-verify-action"
+        REPO="${INPUT_RELEASE_REPO:-frank8ai/aer-verify-action}"
         DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
         if command -v gh >/dev/null 2>&1; then

@@ -27,6 +27,8 @@ jobs:
     outputs:
       tested_tree_sha: ${{ steps.shared.outputs.tested-tree-sha }}
       identity_sha256: ${{ steps.shared.outputs.identity-sha256 }}
+      identity_status: ${{ steps.shared.outputs.identity-status }}
+      producer_attempt: ${{ steps.shared.outputs.producer-attempt }}
       artifact_name: ${{ steps.shared.outputs.artifact-name }}
     steps:
       - uses: actions/checkout@v4
@@ -87,6 +89,7 @@ jobs:
           artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
           expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
           expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
 
   aer-verify-gate:
     name: AER Verify
@@ -104,5 +107,6 @@ jobs:
           artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
           expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
           expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
           require-aer: 'true'
           aer-result: ${{ needs.action-contract-audit.result }}

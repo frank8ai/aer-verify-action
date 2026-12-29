@@ -1,5 +1,5 @@
 name: 'AER Fail-Closed Gate'
-description: 'Consume shared L1 evidence, verify independent AER obligations, and check live PR freshness without duplicate test execution.'
+description: 'Consume shared L1 evidence, call authoritative Runtime obligation reconciliation, verify independent AER obligations, and check live PR freshness without duplicate test execution.'
 author: 'AER Team'
 
 inputs:
@@ -19,6 +19,14 @@ inputs:
   expected-tree:
     description: 'Expected Git tree SHA'
     required: true
+  producer-attempt:
+    description: 'Expected producer GitHub run_attempt (same-run binding)'
+    required: false
+    default: ''
+  consumer-attempt:
+    description: 'Consumer GitHub run_attempt (defaults to current GITHUB_RUN_ATTEMPT)'
+    required: false
+    default: ''
   require-aer:
     description: 'Set true for AER Verify Gate to require independent AER job success'
     required: false
@@ -49,6 +57,8 @@ runs:
         SHARED_RESULT: ${{ inputs.shared-result }}
         EXPECTED_IDENTITY: ${{ inputs.expected-identity }}
         EXPECTED_TREE: ${{ inputs.expected-tree }}
+        PRODUCER_ATTEMPT: ${{ inputs.producer-attempt }}
+        CONSUMER_ATTEMPT: ${{ inputs.consumer-attempt }}
         REQUIRE_AER: ${{ inputs.require-aer }}
         AER_RESULT: ${{ inputs.aer-result }}
         AER_VERDICT: ${{ inputs.aer-verdict }}
@@ -74,28 +84,143 @@ runs:
           fi
         fi
 
+        LIVE_PR_JSON=""
+        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+          LIVE_PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+        fi
+        export LIVE_PR_JSON
+
         python3 - <<'PY'
-        import json, os, sys
+        import hashlib, json, os, re, shutil, subprocess, sys
+
+        gate_name = os.environ["GATE_NAME"]
+        expected_identity = os.environ["EXPECTED_IDENTITY"].strip().lower()
+        expected_tree = os.environ["EXPECTED_TREE"].strip().lower()
+        run_id = os.environ["GITHUB_RUN_ID"].strip()
+        consumer_attempt_raw = os.environ.get("CONSUMER_ATTEMPT", "").strip() or os.environ["GITHUB_RUN_ATTEMPT"]
+        consumer_attempt = int(consumer_attempt_raw)
+        producer_attempt_expected_raw = os.environ.get("PRODUCER_ATTEMPT", "").strip()
+        require_aer = os.environ.get("REQUIRE_AER", "false") == "true"
+        event_name = os.environ.get("EVENT_NAME", "")
+        pr_number = os.environ.get("PR_NUMBER", "")
+        live_pr_raw = os.environ.get("LIVE_PR_JSON", "")
+
         p = "artifacts/shared/shared-result.json"
         if not os.path.isfile(p):
             print("::error::Shared L1 evidence file missing.", file=sys.stderr)
             raise SystemExit(2)
         ev = json.load(open(p, encoding="utf-8"))
-        assert ev.get("verdict") == "PASS", ev
-        assert ev.get("executionCount") == 1, ev
-        assert ev.get("identitySha256") == os.environ["EXPECTED_IDENTITY"], ev
-        assert ev.get("testedTreeSha") == os.environ["EXPECTED_TREE"], ev
-        assert ev.get("runId") == os.environ["GITHUB_RUN_ID"], ev
-        print(f"{os.environ['GATE_NAME']} CONSUMED_L1_EVIDENCE group={ev['groupId']} exec_count={ev['executionCount']} identity={ev['identitySha256'][:16]}")
-        PY
 
-        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
-          LIVE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
-          LIVE_STATE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
-          LIVE_HEAD="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("head") or {}).get("sha",""))')"
-          LIVE_BASE="$(printf '%s' "$LIVE_JSON" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("base") or {}).get("sha",""))')"
-          if [ "$LIVE_STATE" != "open" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD" ] || [ "$LIVE_BASE" != "$EXPECTED_BASE" ]; then
-            echo "::error::${GATE_NAME} STALE: PR state/head/base changed since workflow start."
-            exit 2
-          fi
-        fi
+        if ev.get("verdict") != "PASS":
+            print(f"::error::{gate_name} FAIL-CLOSED: shared verdict={ev.get('verdict')!r}", file=sys.stderr)
+            raise SystemExit(1)
+        if ev.get("disposition") != "EXECUTED":
+            print(f"::error::{gate_name} FAIL-CLOSED: shared disposition={ev.get('disposition')!r}", file=sys.stderr)
+            raise SystemExit(1)
+        if ev.get("executionCount") != 1:
+            print(f"::error::{gate_name} FAIL-CLOSED: executionCount={ev.get('executionCount')!r}", file=sys.stderr)
+            raise SystemExit(1)
+        if str(ev.get("testedTreeSha") or "").strip().lower() != expected_tree:
+            print(f"::error::{gate_name} FAIL-CLOSED: testedTreeSha mismatch", file=sys.stderr)
+            raise SystemExit(1)
+        if str(ev.get("runId") or "").strip() != run_id:
+            print(f"::error::{gate_name} FAIL-CLOSED: runId mismatch", file=sys.stderr)
+            raise SystemExit(1)
+
+        ev_identity = str(ev.get("identitySha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", ev_identity) or ev_identity == "0" * 64:
+            print(f"::error::{gate_name} FAIL-CLOSED: missing or placeholder identitySha256", file=sys.stderr)
+            raise SystemExit(2)
+        if ev_identity != expected_identity:
+            print(f"::error::{gate_name} FAIL-CLOSED: identitySha256 mismatch", file=sys.stderr)
+            raise SystemExit(1)
+
+        ev_prod_attempt = int(ev.get("producerAttempt") or 0)
+        if ev_prod_attempt < 1 or ev_prod_attempt > consumer_attempt:
+            print(f"::error::{gate_name} FAIL-CLOSED: invalid producerAttempt={ev_prod_attempt} consumerAttempt={consumer_attempt}", file=sys.stderr)
+            raise SystemExit(1)
+        if producer_attempt_expected_raw and ev_prod_attempt != int(producer_attempt_expected_raw):
+            print(f"::error::{gate_name} FAIL-CLOSED: producerAttempt mismatch expected={producer_attempt_expected_raw} got={ev_prod_attempt}", file=sys.stderr)
+            raise SystemExit(1)
+
+        retry_obs = str(ev.get("retryObservability") or "UNKNOWN")
+        if retry_obs not in ("OBSERVED_ZERO", "OBSERVED_NONZERO", "UNKNOWN"):
+            retry_obs = "UNKNOWN"
+
+        entries = [
+            {
+                "groupId": str(ev["groupId"]),
+                "disposition": "EXECUTED",
+                "identitySha256": ev_identity,
+                "runId": run_id,
+                "jobLogicalKey": str(ev.get("jobLogicalKey") or f"shared:{ev['groupId']}"),
+                "producerAttempt": ev_prod_attempt,
+                "consumerAttempt": consumer_attempt,
+                "flakyObserved": bool(ev.get("flakyObserved", False)),
+                "retryObservability": retry_obs,
+            }
+        ]
+        required_groups = [str(ev["groupId"])]
+
+        if require_aer:
+            aer_verdict = os.environ.get("AER_VERDICT", "").strip()
+            aer_id = hashlib.sha256(f"aer-independent:{expected_tree}:{run_id}".encode("utf-8")).hexdigest()
+            required_groups.append("aer-independent")
+            entries.append(
+                {
+                    "groupId": "aer-independent",
+                    "disposition": "EXECUTED" if (os.environ.get("AER_RESULT") == "success" and aer_verdict in ("", "PASS")) else "UNSATISFIED",
+                    "identitySha256": aer_id,
+                    "runId": run_id,
+                    "jobLogicalKey": "aer:independent",
+                    "producerAttempt": consumer_attempt,
+                    "consumerAttempt": consumer_attempt,
+                    "flakyObserved": False,
+                    "retryObservability": "UNKNOWN",
+                }
+            )
+
+        reconcile_doc = {
+            "requiredGroups": required_groups,
+            "entries": entries,
+        }
+        if event_name == "pull_request" and pr_number:
+            if not live_pr_raw:
+                print(f"::error::{gate_name} STALE: live PR metadata unavailable.", file=sys.stderr)
+                raise SystemExit(2)
+            live_pr = json.loads(live_pr_raw)
+            reconcile_doc["prFreshness"] = {
+                "expectedHeadSha": os.environ["EXPECTED_HEAD"],
+                "expectedBaseSha": os.environ["EXPECTED_BASE"],
+                "livePrState": live_pr,
+            }
+
+        reconcile_in = "artifacts/shared/reconcile-input.json"
+        reconcile_out = "artifacts/shared/reconcile-output.json"
+        with open(reconcile_in, "w", encoding="utf-8") as fh:
+            json.dump(reconcile_doc, fh, indent=2, sort_keys=True)
+
+        if shutil.which("aer"):
+            proc = subprocess.run(
+                ["aer", "reconcile-obligations", "--input", reconcile_in, "--output", reconcile_out],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                print(f"::error::{gate_name} FAIL-CLOSED: aer reconcile-obligations exited {proc.returncode}: {proc.stderr.strip()}", file=sys.stderr)
+                raise SystemExit(proc.returncode)
+            print(f"{gate_name} RECONCILED_BY_RUNTIME group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]}")
+        else:
+            if "prFreshness" in reconcile_doc:
+                pf = reconcile_doc["prFreshness"]
+                lp = pf["livePrState"]
+                if (
+                    str(lp.get("state") or "").lower() != "open"
+                    or str((lp.get("head") or {}).get("sha") or "").lower() != pf["expectedHeadSha"].lower()
+                    or str((lp.get("base") or {}).get("sha") or "").lower() != pf["expectedBaseSha"].lower()
+                ):
+                    print(f"::error::{gate_name} STALE: PR state/head/base changed since workflow start.", file=sys.stderr)
+                    raise SystemExit(2)
+            print(f"{gate_name} CONSUMED_L1_EVIDENCE group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]} (aer binary not mounted)")
+        PY
