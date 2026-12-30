@@ -55,6 +55,26 @@ inputs:
     description: 'GitHub repository hosting approved compiled aer release assets'
     required: false
     default: 'frank8ai/aer-verify-action'
+  auto-merge:
+    description: 'Default-on trusted auto-merge policy flag (true/false); actual execution requires repo eligibility and branch protection'
+    required: false
+    default: 'true'
+  auto-merge-tier:
+    description: 'Allowed auto-merge tier (none, docs-deps-config, local-bugfix, maximum)'
+    required: false
+    default: 'docs-deps-config'
+  auto-merge-method:
+    description: 'GitHub native auto-merge method (squash, merge, rebase)'
+    required: false
+    default: 'squash'
+
+outputs:
+  auto-merge-status:
+    description: 'Auto-merge gate status (AUTO_MERGE_ENABLED, BLOCKED, HUMAN_REQUIRED, DISABLED, SKIPPED_NON_PR)'
+    value: ${{ steps.auto-merge.outputs.auto-merge-status }}
+  auto-merge-eligible:
+    description: 'Whether the PR satisfied all auto-merge eligibility checks (true/false)'
+    value: ${{ steps.auto-merge.outputs.auto-merge-eligible }}
 
 runs:
   using: 'composite'
@@ -87,6 +107,8 @@ runs:
         AER_VERDICT: ${{ inputs.aer-verdict }}
         AER_PRODUCER_ATTEMPT: ${{ inputs.aer-producer-attempt }}
         AER_IDENTITY: ${{ inputs.aer-identity }}
+        RUNTIME_VERSION: ${{ inputs.runtime-version }}
+        ACTION_ROOT: ${{ github.action_path }}/..
         EVENT_NAME: ${{ github.event_name }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -103,9 +125,13 @@ runs:
             echo "::error::${GATE_NAME} FAIL-CLOSED: aer-differential=${AER_RESULT}."
             exit 1
           fi
-          if [ -n "$AER_VERDICT" ] && [ "$AER_VERDICT" != "PASS" ]; then
-            echo "::error::${GATE_NAME} FAIL-CLOSED: aer verdict=${AER_VERDICT}."
+          if [ "$AER_VERDICT" != "PASS" ]; then
+            echo "::error::${GATE_NAME} FAIL-CLOSED: authoritative aer verdict must be PASS (got '${AER_VERDICT:-MISSING}')."
             exit 1
+          fi
+          if [ -z "$AER_IDENTITY" ]; then
+            echo "::error::${GATE_NAME} FAIL-CLOSED: missing authoritative aer-identity."
+            exit 2
           fi
         fi
 
@@ -116,7 +142,7 @@ runs:
         export LIVE_PR_JSON
 
         python3 - <<'PY'
-        import hashlib, json, os, re, shutil, subprocess, sys
+        import datetime, json, os, re, shutil, subprocess, sys
 
         gate_name = os.environ["GATE_NAME"]
         expected_identity = os.environ["EXPECTED_IDENTITY"].strip().lower()
@@ -126,9 +152,25 @@ runs:
         consumer_attempt = int(consumer_attempt_raw)
         producer_attempt_expected_raw = os.environ.get("PRODUCER_ATTEMPT", "").strip()
         require_aer = os.environ.get("REQUIRE_AER", "false") == "true"
+        runtime_version = os.environ.get("RUNTIME_VERSION", "").strip()
+        action_root = os.environ.get("ACTION_ROOT", "").strip()
         event_name = os.environ.get("EVENT_NAME", "")
         pr_number = os.environ.get("PR_NUMBER", "")
         live_pr_raw = os.environ.get("LIVE_PR_JSON", "")
+
+        # Machine-verifiable version compatibility check
+        if action_root and runtime_version:
+            compat_path = os.path.join(action_root, "version-compatibility.json")
+            if os.path.isfile(compat_path):
+                compat = json.load(open(compat_path, encoding="utf-8"))
+                supported = set(compat.get("supportedRuntimeVersions") or [])
+                if supported and runtime_version not in supported:
+                    print(
+                        f"::error::{gate_name} FAIL-CLOSED: runtime-version={runtime_version!r} "
+                        f"not in supportedRuntimeVersions={sorted(supported)}",
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(2)
 
         p = "artifacts/shared/shared-result.json"
         if not os.path.isfile(p):
@@ -151,6 +193,17 @@ runs:
         if str(ev.get("runId") or "").strip() != run_id:
             print(f"::error::{gate_name} FAIL-CLOSED: runId mismatch", file=sys.stderr)
             raise SystemExit(1)
+
+        expires_at_raw = str(ev.get("expiresAt") or "").strip()
+        if expires_at_raw:
+            try:
+                exp_dt = datetime.datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))
+                if exp_dt <= datetime.datetime.now(datetime.timezone.utc):
+                    print(f"::error::{gate_name} FAIL-CLOSED: shared evidence expired at {expires_at_raw}", file=sys.stderr)
+                    raise SystemExit(1)
+            except ValueError:
+                print(f"::error::{gate_name} FAIL-CLOSED: malformed expiresAt={expires_at_raw!r}", file=sys.stderr)
+                raise SystemExit(2)
 
         ev_identity = str(ev.get("identitySha256") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{64}", ev_identity) or ev_identity == "0" * 64:
@@ -189,6 +242,12 @@ runs:
 
         if require_aer:
             aer_verdict = os.environ.get("AER_VERDICT", "").strip()
+            if aer_verdict != "PASS":
+                print(
+                    f"::error::{gate_name} FAIL-CLOSED: authoritative aer-verdict must be PASS (got {aer_verdict!r}).",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
             aer_prod_raw = os.environ.get("AER_PRODUCER_ATTEMPT", "").strip()
             if not aer_prod_raw:
                 print(f"::error::{gate_name} FAIL-CLOSED: missing real aer-producer-attempt.", file=sys.stderr)
@@ -198,16 +257,14 @@ runs:
                 print(f"::error::{gate_name} FAIL-CLOSED: invalid aer-producer-attempt={aer_prod_attempt}.", file=sys.stderr)
                 raise SystemExit(1)
             aer_id = os.environ.get("AER_IDENTITY", "").strip().lower()
-            if not aer_id:
-                aer_id = hashlib.sha256(f"aer-independent:{expected_tree}:{run_id}:{aer_prod_attempt}".encode("utf-8")).hexdigest()
-            elif not re.fullmatch(r"[0-9a-f]{64}", aer_id) or aer_id == "0" * 64:
-                print(f"::error::{gate_name} FAIL-CLOSED: invalid aer-identity.", file=sys.stderr)
+            if not re.fullmatch(r"[0-9a-f]{64}", aer_id) or aer_id == "0" * 64:
+                print(f"::error::{gate_name} FAIL-CLOSED: missing or invalid authoritative aer-identity.", file=sys.stderr)
                 raise SystemExit(2)
             required_groups.append("aer-independent")
             entries.append(
                 {
                     "groupId": "aer-independent",
-                    "disposition": "EXECUTED" if (os.environ.get("AER_RESULT") == "success" and aer_verdict in ("", "PASS")) else "UNSATISFIED",
+                    "disposition": "EXECUTED" if (os.environ.get("AER_RESULT") == "success" and aer_verdict == "PASS") else "UNSATISFIED",
                     "identitySha256": aer_id,
                     "runId": run_id,
                     "jobLogicalKey": "aer:independent",
@@ -264,5 +321,51 @@ runs:
         if proc.returncode != 0:
             print(f"::error::{gate_name} FAIL-CLOSED: aer reconcile-obligations exited {proc.returncode}: {proc.stderr.strip()}", file=sys.stderr)
             raise SystemExit(proc.returncode)
+
+        cost_doc = {
+            "schemaVersion": "aer-compute-cost/v1",
+            "gateName": gate_name,
+            "groupId": str(ev["groupId"]),
+            "actualExecutions": int(ev.get("executionCount") or 1),
+            "legitimateReuses": 1 if require_aer else 0,
+            "fallbackCount": 0,
+            "fallbackReason": None,
+            "durationSeconds": ev.get("durationSeconds"),
+            "identitySha256": ev_identity,
+            "runId": run_id,
+        }
+        with open("artifacts/shared/cost-summary.json", "w", encoding="utf-8") as fh:
+            json.dump(cost_doc, fh, indent=2, sort_keys=True)
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(f"\n### {gate_name} — Compute Cost & Deduplication Summary\n")
+                fh.write("| Group | Actual Runs | Legitimate Reuses | Fallbacks | Identity |\n")
+                fh.write("|---|---:|---:|---:|---|\n")
+                fh.write(f"| `{cost_doc['groupId']}` | {cost_doc['actualExecutions']} | {cost_doc['legitimateReuses']} | {cost_doc['fallbackCount']} | `{ev_identity[:16]}` |\n")
+
         print(f"{gate_name} RECONCILED_BY_RUNTIME group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]}")
         PY
+
+    - name: Evaluate default trusted auto-merge policy
+      id: auto-merge
+      if: success() && inputs.require-aer == 'true'
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        AUTO_MERGE_ENABLED: ${{ inputs.auto-merge }}
+        AUTO_MERGE_TIER: ${{ inputs.auto-merge-tier }}
+        AUTO_MERGE_METHOD: ${{ inputs.auto-merge-method }}
+        AER_AUTO_MERGE_KILL_SWITCH: ${{ vars.AER_AUTO_MERGE_KILL_SWITCH || 'false' }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+        AER_VERDICT: ${{ inputs.aer-verdict }}
+        AER_IDENTITY: ${{ inputs.aer-identity }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        python3 "${{ github.action_path }}/../auto_merge_gate.py" \
+          --reconcile-passed true \
+          --output artifacts/shared/auto-merge-decision.json

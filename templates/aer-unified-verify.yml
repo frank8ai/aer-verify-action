@@ -112,6 +112,9 @@ jobs:
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: frank8ai/aer-verify-action/gate@v0.2.4
         with:
@@ -126,3 +129,5 @@ jobs:
           aer-verdict: ${{ needs.aer-differential.outputs.verdict }}
           aer-producer-attempt: ${{ needs.aer-differential.outputs.producer_attempt }}
           aer-identity: ${{ needs.aer-differential.outputs.identity }}
+          auto-merge: ${{ vars.AER_AUTO_MERGE_ENABLED != 'false' && vars.AER_AUTO_MERGE_KILL_SWITCH != 'true' && 'true' || 'false' }}
+          auto-merge-tier: ${{ vars.AER_AUTO_MERGE_TIER || 'docs-deps-config' }}

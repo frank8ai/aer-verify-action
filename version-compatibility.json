@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "aer-version-compatibility/v1",
+  "actionVersion": "v0.2.4",
+  "templateVersion": "v0.2.4",
+  "defaultRuntimeVersion": "v0.2.4",
+  "supportedRuntimeVersions": [
+    "v0.2.4",
+    "v0.2.5-rc.1",
+    "v0.2.5"
+  ],
+  "binaryProductVersions": {
+    "v0.2.4": "0.2.4",
+    "v0.2.5-rc.1": "0.2.5-rc.1",
+    "v0.2.5": "0.2.5"
+  },
+  "schemas": {
+    "changeAcceptance": "change-acceptance/v1",
+    "sharedEvidence": "l1-shared-evidence/v1",
+    "trustedVerification": "trusted-verification/v1",
+    "trustedReceipt": "aer-trusted-receipt/v2.1",
+    "autoMergeDecision": "aer-auto-merge-decision/v1"
+  },
+  "autoMergeDefaults": {
+    "policyEnabledByDefault": true,
+    "defaultTier": "docs-deps-config",
+    "supportedTiers": [
+      "none",
+      "docs-deps-config",
+      "local-bugfix",
+      "maximum"
+    ],
+    "requiresBranchProtection": true,
+    "requiresRepoAutoMergeEnabled": true
+  }
+}
