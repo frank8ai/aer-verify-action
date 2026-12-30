@@ -255,6 +255,10 @@ jobs:
           PY
 
           cd "$FIXTURE"
+          echo "=== Docker preflight diagnostics ==="
+          command -v docker || true
+          docker version || true
+          time docker info --format '{{.ServerVersion}}' || true
           export INPUT_VERSION="v0.2.4"
           export INPUT_CONTRACT_PATH=".aer/acceptance/default.yml"
           export INPUT_DOCKER_IMAGE="$SHARED_IMAGE_DIGEST"
