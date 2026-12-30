@@ -186,6 +186,37 @@ class F03AutoMergeGateTests(unittest.TestCase):
         self.assertEqual(res2.status, "DISABLED")
         self.assertIn("AUTO_MERGE_POLICY_DISABLED", res2.reasons)
 
+    def test_runtime_policy_parity_verdict_config_labels_and_maximum_tier(self) -> None:
+        # verdictConfigurationFiles must never classify as docs-deps-config
+        self.assertEqual(amg.classify_change_tier(["conftest.py"]), "local-bugfix")
+        self.assertEqual(amg.classify_change_tier(["pyproject.toml"]), "local-bugfix")
+        # Added/removed non-tier1 files classify as maximum (matching core/aer/merge_policy.py)
+        self.assertEqual(
+            amg.classify_change_tier(["src/new_module.py"], file_statuses={"src/new_module.py": "added"}),
+            "maximum",
+        )
+        self.assertEqual(
+            amg.classify_change_tier(["src/app.py"], file_statuses={"src/app.py": "modified"}),
+            "local-bugfix",
+        )
+        # High-risk opt-out label forces HUMAN_REQUIRED even for docs-only PR
+        kw = self._base_kwargs()
+        kw["live_pr"] = {**kw["live_pr"], "labels": [{"name": "high-risk"}]}
+        res = amg.evaluate_auto_merge_gate(**kw)
+        self.assertEqual(res.status, "HUMAN_REQUIRED")
+        self.assertFalse(res.eligible)
+        self.assertIn("HIGH_RISK_LABEL_PRESENT:high-risk", res.reasons)
+
+    def test_gate_cost_summary_consumes_runtime_metrics_not_hardcoded(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        gate_text = (root / "gate" / "action.yml").read_text(encoding="utf-8")
+        self.assertNotIn('"legitimateReuses": 1 if require_aer else 0', gate_text)
+        self.assertIn("runtime-acceptance-evidence", gate_text)
+        self.assertIn("runtime-reconcile-obligations", gate_text)
+        action_text = (root / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("reusedCandidateGateCount", action_text)
+        self.assertIn("executedCandidateGateCount", action_text)
+
 
 if __name__ == "__main__":
     unittest.main()

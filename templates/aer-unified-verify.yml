@@ -64,6 +64,10 @@ jobs:
     outputs:
       verdict: ${{ steps.aer.outputs.verdict }}
       identity: ${{ steps.aer.outputs.identity }}
+      reused_count: ${{ steps.aer.outputs.reused-count }}
+      executed_count: ${{ steps.aer.outputs.executed-count }}
+      fallback_count: ${{ steps.aer.outputs.fallback-count }}
+      fallback_reason: ${{ steps.aer.outputs.fallback-reason }}
       producer_attempt: ${{ steps.attempt.outputs.producer_attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -129,5 +133,9 @@ jobs:
           aer-verdict: ${{ needs.aer-differential.outputs.verdict }}
           aer-producer-attempt: ${{ needs.aer-differential.outputs.producer_attempt }}
           aer-identity: ${{ needs.aer-differential.outputs.identity }}
+          aer-reused-count: ${{ needs.aer-differential.outputs.reused_count }}
+          aer-executed-count: ${{ needs.aer-differential.outputs.executed_count }}
+          aer-fallback-count: ${{ needs.aer-differential.outputs.fallback_count }}
+          aer-fallback-reason: ${{ needs.aer-differential.outputs.fallback_reason }}
           auto-merge: ${{ vars.AER_AUTO_MERGE_ENABLED != 'false' && vars.AER_AUTO_MERGE_KILL_SWITCH != 'true' && 'true' || 'false' }}
           auto-merge-tier: ${{ vars.AER_AUTO_MERGE_TIER || 'docs-deps-config' }}

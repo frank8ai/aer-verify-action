@@ -47,6 +47,22 @@ inputs:
     description: 'Optional authoritative 64-hex computation identity of the independent AER job'
     required: false
     default: ''
+  aer-reused-count:
+    description: 'Optional real candidate gate reuse count from Runtime executionMetrics'
+    required: false
+    default: ''
+  aer-executed-count:
+    description: 'Optional real candidate gate independent execution count from Runtime executionMetrics'
+    required: false
+    default: ''
+  aer-fallback-count:
+    description: 'Optional real fallback count from Runtime obligationReconciliation ledger'
+    required: false
+    default: ''
+  aer-fallback-reason:
+    description: 'Optional real fallback reason(s) from Runtime obligationReconciliation ledger'
+    required: false
+    default: ''
   runtime-version:
     description: 'Exact AER runtime release tag used when auto-installing compiled binary'
     required: false
@@ -111,6 +127,10 @@ runs:
         AER_VERDICT: ${{ inputs.aer-verdict }}
         AER_PRODUCER_ATTEMPT: ${{ inputs.aer-producer-attempt }}
         AER_IDENTITY: ${{ inputs.aer-identity }}
+        AER_REUSED_COUNT: ${{ inputs.aer-reused-count }}
+        AER_EXECUTED_COUNT: ${{ inputs.aer-executed-count }}
+        AER_FALLBACK_COUNT: ${{ inputs.aer-fallback-count }}
+        AER_FALLBACK_REASON: ${{ inputs.aer-fallback-reason }}
         RUNTIME_VERSION: ${{ inputs.runtime-version }}
         ACTION_ROOT: ${{ github.action_path }}/..
         EVENT_NAME: ${{ github.event_name }}
@@ -326,14 +346,44 @@ runs:
             print(f"::error::{gate_name} FAIL-CLOSED: aer reconcile-obligations exited {proc.returncode}: {proc.stderr.strip()}", file=sys.stderr)
             raise SystemExit(proc.returncode)
 
+        recon_doc = {}
+        if os.path.isfile(reconcile_out):
+            recon_doc = json.load(open(reconcile_out, encoding="utf-8"))
+
+        aer_reused_raw = os.environ.get("AER_REUSED_COUNT", "").strip()
+        aer_executed_raw = os.environ.get("AER_EXECUTED_COUNT", "").strip()
+        aer_fallback_raw = os.environ.get("AER_FALLBACK_COUNT", "").strip()
+        aer_fallback_reason = os.environ.get("AER_FALLBACK_REASON", "").strip()
+
+        shared_execs = int(ev.get("executionCount") or 1)
+        if require_aer and aer_reused_raw.isdigit():
+            actual_execs = shared_execs + (int(aer_executed_raw) if aer_executed_raw.isdigit() else 0)
+            legitimate_reuses = int(aer_reused_raw)
+            fallback_count = int(aer_fallback_raw) if aer_fallback_raw.isdigit() else 0
+            fallback_reason = aer_fallback_reason or None
+            metrics_source = "runtime-acceptance-evidence"
+        else:
+            recon_ledger = recon_doc.get("ledger") or []
+            recon_fallbacks = [
+                str(e.get("reason") or "")
+                for e in recon_ledger
+                if isinstance(e, dict) and "FALLBACK" in str(e.get("reason") or "")
+            ]
+            actual_execs = int(recon_doc.get("executedCount", shared_execs))
+            legitimate_reuses = int(recon_doc.get("reusedCount", 0))
+            fallback_count = len(recon_fallbacks)
+            fallback_reason = ",".join(sorted(set(recon_fallbacks))) or None
+            metrics_source = "runtime-reconcile-obligations"
+
         cost_doc = {
             "schemaVersion": "aer-compute-cost/v1",
             "gateName": gate_name,
             "groupId": str(ev["groupId"]),
-            "actualExecutions": int(ev.get("executionCount") or 1),
-            "legitimateReuses": 1 if require_aer else 0,
-            "fallbackCount": 0,
-            "fallbackReason": None,
+            "metricsSource": metrics_source,
+            "actualExecutions": actual_execs,
+            "legitimateReuses": legitimate_reuses,
+            "fallbackCount": fallback_count,
+            "fallbackReason": fallback_reason,
             "durationSeconds": ev.get("durationSeconds"),
             "identitySha256": ev_identity,
             "runId": run_id,
@@ -344,9 +394,9 @@ runs:
         if summary_path:
             with open(summary_path, "a", encoding="utf-8") as fh:
                 fh.write(f"\n### {gate_name} — Compute Cost & Deduplication Summary\n")
-                fh.write("| Group | Actual Runs | Legitimate Reuses | Fallbacks | Identity |\n")
-                fh.write("|---|---:|---:|---:|---|\n")
-                fh.write(f"| `{cost_doc['groupId']}` | {cost_doc['actualExecutions']} | {cost_doc['legitimateReuses']} | {cost_doc['fallbackCount']} | `{ev_identity[:16]}` |\n")
+                fh.write("| Group | Actual Runs | Legitimate Reuses | Fallbacks | Source | Identity |\n")
+                fh.write("|---|---:|---:|---:|---|---|\n")
+                fh.write(f"| `{cost_doc['groupId']}` | {cost_doc['actualExecutions']} | {cost_doc['legitimateReuses']} | {cost_doc['fallbackCount']} | `{metrics_source}` | `{ev_identity[:16]}` |\n")
 
         print(f"{gate_name} RECONCILED_BY_RUNTIME group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]}")
         PY

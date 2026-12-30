@@ -58,6 +58,18 @@ outputs:
   identity:
     description: 'Authoritative 64-hex computation identity emitted by aer accept (empty if unavailable)'
     value: ${{ steps.run-aer.outputs.identity }}
+  reused-count:
+    description: 'Real candidate gate reuse count emitted by Runtime executionMetrics'
+    value: ${{ steps.run-aer.outputs.reused-count }}
+  executed-count:
+    description: 'Real candidate gate independent execution count emitted by Runtime executionMetrics'
+    value: ${{ steps.run-aer.outputs.executed-count }}
+  fallback-count:
+    description: 'Real independent fallback count emitted by Runtime obligationReconciliation ledger'
+    value: ${{ steps.run-aer.outputs.fallback-count }}
+  fallback-reason:
+    description: 'Real fallback reason(s) emitted by Runtime obligationReconciliation ledger'
+    value: ${{ steps.run-aer.outputs.fallback-reason }}
 
 runs:
   using: 'composite'
@@ -271,10 +283,33 @@ runs:
         import json, re, sys
         try:
             doc = json.load(open(sys.argv[1], encoding="utf-8-sig"))
-            ident = str((doc.get("executionMetrics") or {}).get("acceptanceIdentitySha256") or "").strip().lower()
+            metrics = doc.get("executionMetrics") or {}
+            recon = doc.get("obligationReconciliation") or {}
+            ident = str(metrics.get("acceptanceIdentitySha256") or "").strip().lower()
+            lines = []
             if re.fullmatch(r"[0-9a-f]{64}", ident) and ident != "0" * 64:
+                lines.append(f"identity={ident}\n")
+            if "reusedCandidateGateCount" in metrics:
+                lines.append(f"reused-count={int(metrics['reusedCandidateGateCount'])}\n")
+            elif "reusedCount" in recon:
+                lines.append(f"reused-count={int(recon['reusedCount'])}\n")
+            if "executedCandidateGateCount" in metrics:
+                lines.append(f"executed-count={int(metrics['executedCandidateGateCount'])}\n")
+            elif "executedCount" in recon:
+                lines.append(f"executed-count={int(recon['executedCount'])}\n")
+            ledger = recon.get("ledger") or []
+            fallbacks = [
+                str(e.get("reason") or "")
+                for e in ledger
+                if isinstance(e, dict) and "FALLBACK" in str(e.get("reason") or "")
+            ]
+            if ledger or "reusedCandidateGateCount" in metrics:
+                lines.append(f"fallback-count={len(fallbacks)}\n")
+                if fallbacks:
+                    lines.append(f"fallback-reason={','.join(sorted(set(fallbacks)))}\n")
+            if lines:
                 with open(sys.argv[2], "a", encoding="utf-8") as fh:
-                    fh.write(f"identity={ident}\n")
+                    fh.writelines(lines)
         except Exception:
             pass
         PYID

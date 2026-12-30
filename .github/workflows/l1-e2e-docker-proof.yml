@@ -210,6 +210,10 @@ jobs:
     outputs:
       verdict: ${{ steps.consume.outputs.verdict }}
       identity: ${{ steps.consume.outputs.identity }}
+      reused_count: ${{ steps.consume.outputs.reused-count }}
+      executed_count: ${{ steps.consume.outputs.executed-count }}
+      fallback_count: ${{ steps.consume.outputs.fallback-count }}
+      fallback_reason: ${{ steps.consume.outputs.fallback-reason }}
       producer_attempt: ${{ steps.consume.outputs.producer_attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -374,3 +378,7 @@ jobs:
           aer-verdict: ${{ needs.aer-differential.outputs.verdict }}
           aer-producer-attempt: ${{ needs.aer-differential.outputs.producer_attempt }}
           aer-identity: ${{ needs.aer-differential.outputs.identity }}
+          aer-reused-count: ${{ needs.aer-differential.outputs.reused_count }}
+          aer-executed-count: ${{ needs.aer-differential.outputs.executed_count }}
+          aer-fallback-count: ${{ needs.aer-differential.outputs.fallback_count }}
+          aer-fallback-reason: ${{ needs.aer-differential.outputs.fallback_reason }}

@@ -56,22 +56,46 @@ PROTECTED_PATTERNS: tuple[str, ...] = (
 DOCS_DEPS_CONFIG_PATTERNS: tuple[str, ...] = (
     "*.md",
     "**/*.md",
+    "*.mdx",
+    "**/*.mdx",
+    "*.rst",
+    "**/*.rst",
+    "*.adoc",
+    "**/*.adoc",
     "docs/*",
     "docs/**",
     ".gitignore",
+    ".gitattributes",
     ".editorconfig",
-    ".prettierrc*",
-    ".eslintrc*",
-    "ruff.toml",
-    ".ruff.toml",
     "requirements*.txt",
-    "poetry.lock",
-    "uv.lock",
+    "constraints*.txt",
+    "*.lock",
+    "**/*.lock",
     "package-lock.json",
     "pnpm-lock.yaml",
-    "yarn.lock",
-    "Cargo.lock",
+    "go.sum",
 )
+
+# Mirrors aer-runtime config/merge-policy.json verdictConfigurationFiles:
+# files that decide which tests run or what counts as pass are NEVER tier-1.
+VERDICT_CONFIG_FILES: frozenset[str] = frozenset({
+    "pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    "pyproject.toml",
+    "package.json",
+    "makefile",
+    "gnumakefile",
+    "conftest.py",
+})
+
+# Human opt-out labels that lower autonomy to HUMAN_REQUIRED (never raise it).
+HIGH_RISK_LABELS: frozenset[str] = frozenset({
+    "high-risk",
+    "do-not-merge",
+    "manual-review-required",
+    "aer:no-auto-merge",
+})
 
 TIER_ORDER: dict[str, int] = {
     "none": 0,
@@ -94,16 +118,36 @@ def _matches_any(path: str, patterns: Sequence[str]) -> bool:
     return False
 
 
-def classify_change_tier(changed_files: Sequence[str]) -> str:
-    """Classify changed files into protected, docs-deps-config, or code-change."""
+def _is_verdict_config(path: str) -> bool:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.rsplit("/", 1)[-1].lower() in VERDICT_CONFIG_FILES
+
+
+def classify_change_tier(
+    changed_files: Sequence[str],
+    file_statuses: Mapping[str, str] | None = None,
+) -> str:
+    """Classify changed files into protected, docs-deps-config, local-bugfix, or maximum.
+
+    Mirrors aer-runtime core/aer/merge_policy.py classify_tier without introducing new tiers.
+    """
     files = [f.strip().replace("\\", "/") for f in changed_files if f and f.strip()]
     if not files:
         return "protected"
     for f in files:
         if _matches_any(f, PROTECTED_PATTERNS):
             return "protected"
-    if all(_matches_any(f, DOCS_DEPS_CONFIG_PATTERNS) for f in files):
+    if all((not _is_verdict_config(f)) and _matches_any(f, DOCS_DEPS_CONFIG_PATTERNS) for f in files):
         return "docs-deps-config"
+    if file_statuses:
+        for f in files:
+            if (not _is_verdict_config(f)) and _matches_any(f, DOCS_DEPS_CONFIG_PATTERNS):
+                continue
+            st = str(file_statuses.get(f, "")).strip().lower()
+            if st not in ("m", "modified"):
+                return "maximum"
     return "local-bugfix"
 
 
@@ -183,6 +227,7 @@ def evaluate_auto_merge_gate(
     reconcile_passed: bool,
     live_pr: Mapping[str, Any] | None,
     changed_files: Sequence[str] | None,
+    file_statuses: Mapping[str, str] | None = None,
     repo_info: Mapping[str, Any] | None,
     branch_protection_status: int,
     branch_protection: Mapping[str, Any] | None,
@@ -304,7 +349,30 @@ def evaluate_auto_merge_gate(
             timestamp=now_ts,
         )
 
-    # 3. Change tier & protected surface classification
+    # 3. Human opt-out labels & change tier / protected surface classification
+    pr_labels = [
+        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
+        for lbl in (live_pr.get("labels") or [])
+    ] if isinstance(live_pr, Mapping) else []
+    opt_out_label = next((lbl for lbl in pr_labels if lbl in HIGH_RISK_LABELS), "")
+    if opt_out_label:
+        return AutoMergeDecision(
+            status="HUMAN_REQUIRED",
+            policy_enabled=policy_enabled,
+            configured_tier=tier_cfg,
+            detected_tier="protected",
+            eligible=False,
+            executed=False,
+            reasons=(f"HIGH_RISK_LABEL_PRESENT:{opt_out_label}",),
+            repo=repo,
+            pr_number=pr_number,
+            expected_head_sha=exp_head,
+            live_head_sha=live_head,
+            aer_verdict=verdict,
+            aer_identity=identity,
+            timestamp=now_ts,
+        )
+
     if changed_files is None:
         return AutoMergeDecision(
             status="HUMAN_REQUIRED",
@@ -323,7 +391,7 @@ def evaluate_auto_merge_gate(
             timestamp=now_ts,
         )
 
-    detected_tier = classify_change_tier(changed_files)
+    detected_tier = classify_change_tier(changed_files, file_statuses=file_statuses)
     if detected_tier == "protected":
         return AutoMergeDecision(
             status="HUMAN_REQUIRED",
@@ -471,6 +539,7 @@ def main(argv: list[str] | None = None) -> int:
 
     live_pr = None
     changed_files = None
+    file_statuses = None
     repo_info = None
     bp_status = 0
     bp_data = None
@@ -487,6 +556,11 @@ def main(argv: list[str] | None = None) -> int:
             fst, files_payload = _gh_api_get(api_base, f"/repos/{args.repo}/pulls/{pr_num}/files?per_page=100", token)
             if fst == 200 and isinstance(files_payload, list):
                 changed_files = [str(f.get("filename") or "") for f in files_payload if isinstance(f, dict)]
+                file_statuses = {
+                    str(f.get("filename") or "").replace("\\", "/"): str(f.get("status") or "")
+                    for f in files_payload
+                    if isinstance(f, dict) and f.get("filename")
+                }
             rst, repo_payload = _gh_api_get(api_base, f"/repos/{args.repo}", token)
             if rst == 200 and isinstance(repo_payload, dict):
                 repo_info = repo_payload
@@ -518,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
         reconcile_passed=reconcile_passed,
         live_pr=live_pr,
         changed_files=changed_files,
+        file_statuses=file_statuses,
         repo_info=repo_info,
         branch_protection_status=bp_status,
         branch_protection=bp_data if isinstance(bp_data, dict) else None,
