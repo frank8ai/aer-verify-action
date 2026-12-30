@@ -4,9 +4,9 @@ author: 'AER Team'
 
 inputs:
   version:
-    description: 'Exact AER Verify runtime version release tag with published assets (B5: synchronized formal release v0.2.4 containing aer-runtime#331)'
+    description: 'Exact AER Verify runtime version release tag with published assets (B5: synchronized formal release v0.2.5)'
     required: false
-    default: 'v0.2.4'
+    default: 'v0.2.5'
   release-repo:
     description: 'GitHub repository hosting compiled aer release assets'
     required: false
