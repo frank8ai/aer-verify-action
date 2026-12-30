@@ -27,6 +27,8 @@ jobs:
     outputs:
       tested_tree_sha: ${{ steps.shared.outputs.tested-tree-sha }}
       identity_sha256: ${{ steps.shared.outputs.identity-sha256 }}
+      identity_status: ${{ steps.shared.outputs.identity-status }}
+      producer_attempt: ${{ steps.shared.outputs.producer-attempt }}
       artifact_name: ${{ steps.shared.outputs.artifact-name }}
     steps:
       - uses: actions/checkout@v4
@@ -46,12 +48,15 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      aer_producer_attempt: ${{ steps.audit.outputs.aer_producer_attempt }}
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Verify fail-closed rejection on forged PASS & missing evidence
+      - id: audit
+        name: Verify fail-closed rejection on forged PASS & missing evidence
         shell: bash
         run: |
           set -euo pipefail
@@ -69,6 +74,7 @@ jobs:
           set -e
           test "$RC_CRASH" -eq 2
           test "$RC_MISSING" -eq 2
+          echo "aer_producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           echo "FAIL_CLOSED_AUDIT_PASS (crashed_exit=$RC_CRASH, missing_exit=$RC_MISSING)"
 
   ci-gate:
@@ -80,6 +86,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - uses: ./gate
         with:
           gate-name: CI
@@ -87,6 +95,7 @@ jobs:
           artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
           expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
           expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
 
   aer-verify-gate:
     name: AER Verify
@@ -97,6 +106,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - uses: ./gate
         with:
           gate-name: AER Verify
@@ -104,5 +115,7 @@ jobs:
           artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
           expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
           expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
           require-aer: 'true'
           aer-result: ${{ needs.action-contract-audit.result }}
+          aer-producer-attempt: ${{ needs.action-contract-audit.outputs.aer_producer_attempt }}

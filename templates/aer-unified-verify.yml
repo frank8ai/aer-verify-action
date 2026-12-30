@@ -1,8 +1,10 @@
 name: AER Unified Verify
 
 # Zero-Friction Single-DAG Template (Copy once, never maintain custom dedup scripts)
-# Edit ONLY `test-command` (and optional `docker-image`). All identity, retention,
-# fail-closed reconciliation, and PR freshness logic upgrades with aer-verify-action.
+# Edit ONLY `test-command` (and optional `docker-image`).
+# B5 RELEASE NOTE: Pinned to synchronized immutable release `v0.2.4-rc.2` containing
+# aer-runtime#331. Replace with the next immutable release tag or full commit SHA on upgrade.
+# Do NOT switch back to mutable branch refs or legacy releases.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -29,12 +31,14 @@ jobs:
     outputs:
       tested_tree_sha: ${{ steps.shared.outputs.tested-tree-sha }}
       identity_sha256: ${{ steps.shared.outputs.identity-sha256 }}
+      identity_status: ${{ steps.shared.outputs.identity-status }}
+      producer_attempt: ${{ steps.shared.outputs.producer-attempt }}
       artifact_name: ${{ steps.shared.outputs.artifact-name }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0, persist-credentials: false }
       - id: shared
-        uses: frank8ai/aer-verify-action/shared-run@main
+        uses: frank8ai/aer-verify-action/shared-run@v0.2.4-rc.2
         with:
           group-id: unit
           test-command: "python3 -m pytest -q"
@@ -47,14 +51,18 @@ jobs:
     timeout-minutes: 20
     outputs:
       verdict: ${{ steps.aer.outputs.verdict }}
+      producer_attempt: ${{ steps.attempt.outputs.producer_attempt }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0, persist-credentials: false }
+      - id: attempt
+        shell: bash
+        run: echo "producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - id: aer
-        uses: frank8ai/aer-verify-action@main
+        uses: frank8ai/aer-verify-action@v0.2.4-rc.2
         env: { GIT_NO_REPLACE_OBJECTS: '1', GH_TOKEN: '${{ github.token }}', GITHUB_TOKEN: '${{ github.token }}' }
         with:
-          version: 'v0.2.3'
+          version: 'v0.2.4-rc.2'
           docker-image: 'python:3.12-slim'
           contract-path: '.aer/acceptance/default.yml'
 
@@ -65,13 +73,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: frank8ai/aer-verify-action/gate@main
+      - uses: frank8ai/aer-verify-action/gate@v0.2.4-rc.2
         with:
           gate-name: CI
           shared-result: ${{ needs.shared-tests.result }}
           artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
           expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
           expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
 
   aer-verify-gate:
     name: AER Verify
@@ -80,13 +89,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: frank8ai/aer-verify-action/gate@main
+      - uses: frank8ai/aer-verify-action/gate@v0.2.4-rc.2
         with:
           gate-name: AER Verify
           shared-result: ${{ needs.shared-tests.result }}
           artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
           expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
           expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
           require-aer: 'true'
           aer-result: ${{ needs.aer-differential.result }}
           aer-verdict: ${{ needs.aer-differential.outputs.verdict }}
+          aer-producer-attempt: ${{ needs.aer-differential.outputs.producer_attempt }}

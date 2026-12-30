@@ -1,5 +1,5 @@
 name: 'AER Shared Deterministic Run'
-description: 'Execute a shared deterministic test group once, compute authoritative identity, and upload attempt-scoped L1 evidence.'
+description: 'Execute a shared deterministic test group once, invoke authoritative Runtime identity calculation, and upload attempt-scoped L1 evidence.'
 author: 'AER Team'
 
 inputs:
@@ -14,6 +14,30 @@ inputs:
     description: 'Artifact retention days (V1.1 cap: 7)'
     required: false
     default: '7'
+  contract-path:
+    description: 'Optional acceptance contract path used to compute contractSha256 from actual bytes'
+    required: false
+    default: '.aer/acceptance/default.yml'
+  image-digest:
+    description: 'Optional pinned container image digest (repo@sha256:...); never fabricated if unobserved'
+    required: false
+    default: ''
+  runtime-version:
+    description: 'Exact AER runtime release tag used when auto-installing compiled binary (falls back to aer on PATH if already present)'
+    required: false
+    default: 'v0.2.4-rc.2'
+  release-repo:
+    description: 'GitHub repository hosting approved compiled aer release assets'
+    required: false
+    default: 'frank8ai/aer-verify-action'
+  retry-observability:
+    description: 'Explicit observed retry state (OBSERVED_ZERO, OBSERVED_NONZERO, UNKNOWN)'
+    required: false
+    default: 'UNKNOWN'
+  require-runtime:
+    description: 'Fail closed if authoritative aer runtime is unavailable for compute-identity'
+    required: false
+    default: 'true'
 
 outputs:
   tested-commit-sha:
@@ -23,8 +47,14 @@ outputs:
     description: 'Exact tested Git tree SHA'
     value: ${{ steps.pin.outputs.tested_tree_sha }}
   identity-sha256:
-    description: '64-hex computation identity SHA-256'
+    description: '64-hex authoritative computation identity SHA-256 (empty if runtime unavailable)'
     value: ${{ steps.run_shared.outputs.identity_sha256 }}
+  identity-status:
+    description: 'AUTHORITATIVE or UNAVAILABLE_FALLBACK_FULL'
+    value: ${{ steps.run_shared.outputs.identity_status }}
+  producer-attempt:
+    description: 'GitHub run attempt that produced this L1 evidence'
+    value: ${{ steps.pin.outputs.producer_attempt }}
   artifact-name:
     description: 'Attempt-scoped L1 shared artifact name'
     value: ${{ steps.pin.outputs.artifact_name }}
@@ -32,6 +62,14 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: Ensure approved AER standalone runtime is installed
+      if: inputs.require-runtime == 'true'
+      shell: bash
+      env:
+        AER_RUNTIME_VERSION: ${{ inputs.runtime-version }}
+        AER_RELEASE_REPO: ${{ inputs.release-repo }}
+      run: bash "${{ github.action_path }}/../scripts/install_runtime.sh"
+
     - name: Pin exact commit and tree SHA
       id: pin
       shell: bash
@@ -44,6 +82,7 @@ runs:
         ART_NAME="aer-shared-${GROUP_ID}-${GITHUB_RUN_ID}-att-${GITHUB_RUN_ATTEMPT}"
         echo "tested_commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
         echo "tested_tree_sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
+        echo "producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
         echo "artifact_name=${ART_NAME}" >> "$GITHUB_OUTPUT"
 
     - name: Execute shared deterministic test group once
@@ -54,12 +93,22 @@ runs:
         TEST_COMMAND: ${{ inputs.test-command }}
         TESTED_TREE_SHA: ${{ steps.pin.outputs.tested_tree_sha }}
         TESTED_COMMIT_SHA: ${{ steps.pin.outputs.tested_commit_sha }}
+        CONTRACT_PATH: ${{ inputs.contract-path }}
+        IMAGE_DIGEST: ${{ inputs.image-digest }}
+        RUNTIME_VERSION: ${{ inputs.runtime-version }}
+        RETRY_OBSERVABILITY: ${{ inputs.retry-observability }}
+        REQUIRE_RUNTIME: ${{ inputs.require-runtime }}
       run: |
         set -euo pipefail
         mkdir -p artifacts/shared
-        bash -euo pipefail -c "$TEST_COMMAND" | tee artifacts/shared/test.log
+        set +e
+        bash -euo pipefail -c "$TEST_COMMAND" 2>&1 | tee artifacts/shared/test.log
+        TEST_EXIT=${PIPESTATUS[0]}
+        set -e
+        export TEST_EXIT
+
         python3 - <<'PY'
-        import hashlib, json, os, shutil, subprocess
+        import hashlib, json, os, pathlib, platform, shutil, subprocess, sys
 
         group_id = os.environ["GROUP_ID"]
         tree_sha = os.environ["TESTED_TREE_SHA"]
@@ -68,6 +117,74 @@ runs:
         repo = os.environ["GITHUB_REPOSITORY"]
         run_id = os.environ["GITHUB_RUN_ID"]
         attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+        test_exit = int(os.environ["TEST_EXIT"])
+        contract_path = os.environ.get("CONTRACT_PATH", "").strip()
+        image_digest = os.environ.get("IMAGE_DIGEST", "").strip()
+        runtime_version = os.environ.get("RUNTIME_VERSION", "").strip()
+        retry_obs = os.environ.get("RETRY_OBSERVABILITY", "UNKNOWN").strip().upper()
+        if retry_obs not in ("OBSERVED_ZERO", "OBSERVED_NONZERO", "UNKNOWN"):
+            retry_obs = "UNKNOWN"
+
+        def sha256_bytes(data: bytes) -> str:
+            return "sha256:" + hashlib.sha256(data).hexdigest()
+
+        def sha256_file_or_desc(rel_path: str, fallback_desc: str) -> str:
+            p = pathlib.Path(rel_path) if rel_path else None
+            if p is not None and p.is_file():
+                return sha256_bytes(p.read_bytes())
+            return sha256_bytes(fallback_desc.encode("utf-8"))
+
+        # Compute real digests from actual inputs (zero-placeholder digests forbidden).
+        contract_sha = sha256_file_or_desc(contract_path, f"no-contract-file:{repo}:{group_id}")
+        oracle_sha = sha256_bytes(cmd.encode("utf-8"))
+        proof_plan_sha = sha256_bytes(
+            json.dumps(
+                {"groupId": group_id, "command": cmd, "testedTreeSha": tree_sha},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+
+        # Observe actual working tree cleanliness (never assume clean).
+        wt_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        working_tree_clean = (wt_proc.returncode == 0 and wt_proc.stdout.strip() == "")
+
+        # Observe actual validator version from installed Runtime when available.
+        aer_cmd = None
+        if shutil.which("aer"):
+            aer_cmd = ["aer"]
+        else:
+            probe = subprocess.run(
+                ["python3", "-m", "aer", "--version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0:
+                aer_cmd = ["python3", "-m", "aer"]
+
+        validator_version = runtime_version
+        if not validator_version and aer_cmd is not None:
+            ver_proc = subprocess.run(aer_cmd + ["--version"], capture_output=True, text=True, check=False)
+            if ver_proc.returncode == 0:
+                try:
+                    ver_doc = json.loads(ver_proc.stdout)
+                    validator_version = str(
+                        ver_doc.get("productVersion")
+                        or ver_doc.get("declaredDistributionVersion")
+                        or ""
+                    ).strip()
+                except Exception:
+                    validator_version = ""
+        if not validator_version:
+            validator_version = "unobserved"
+
+        effective_image = image_digest if image_digest else f"host:{platform.system().lower()}-{platform.machine().lower()}:unpinned"
 
         spec = {
             "repo": repo,
@@ -77,48 +194,74 @@ runs:
             "command": cmd,
             "args": [],
             "workingDir": ".",
-            "testTargets": ["tests"],
-            "envAllowlist": {"TZ": "UTC"},
-            "toolchain": {"python": "3.12"},
-            "platform": {"os": "linux", "arch": "x86_64"},
-            "imageDigest": "host@sha256:" + "0" * 64,
+            "testTargets": [],
+            "envAllowlist": {},
+            "toolchain": {"python": platform.python_version()},
+            "platform": {
+                "os": platform.system().lower(),
+                "arch": platform.machine().lower(),
+            },
+            "imageDigest": effective_image,
             "hermeticity": {
                 "networkIsolated": False,
                 "isolationMode": "host_unsealed",
-                "inputClosureVerified": True,
-                "secretsExcluded": True,
+                "inputClosureVerified": False,
+                "secretsExcluded": False,
                 "externalIoObserved": False,
             },
-            "contractSha256": "sha256:" + "0" * 64,
-            "oracleSha256": "sha256:" + "0" * 64,
-            "proofPlanSha256": "sha256:" + "0" * 64,
+            "contractSha256": contract_sha,
+            "oracleSha256": oracle_sha,
+            "proofPlanSha256": proof_plan_sha,
             "policyVersion": "v1.1",
-            "validatorVersion": "0.2.3",
+            "validatorVersion": validator_version,
             "independentExecutionRequired": False,
             "authorizedProducers": [],
+            "inputClosure": {
+                "workingTreeClean": working_tree_clean,
+            },
         }
         with open("artifacts/shared/identity-spec.json", "w", encoding="utf-8") as fh:
             json.dump(spec, fh, indent=2, sort_keys=True)
 
+        # Runtime is the SOLE authoritative computation identity implementation.
+        # No independent fallback hash is computed here.
         ident = ""
-        if shutil.which("aer"):
+        identity_status = "UNAVAILABLE_FALLBACK_FULL"
+        require_runtime = os.environ.get("REQUIRE_RUNTIME", "true").strip().lower() == "true"
+        if aer_cmd is not None:
             proc = subprocess.run(
-                ["aer", "compute-identity", "--spec", "artifacts/shared/identity-spec.json"],
+                aer_cmd + ["compute-identity", "--spec", "artifacts/shared/identity-spec.json"],
                 capture_output=True,
                 text=True,
+                check=False,
             )
             if proc.returncode == 0:
-                ident = json.loads(proc.stdout)["identitySha256"]
-        if not ident:
-            raw = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            ident = hashlib.sha256(b"aer-comp-id/v1\x00" + raw).hexdigest()
+                try:
+                    candidate_id = str(json.loads(proc.stdout).get("identitySha256") or "").strip().lower()
+                    if len(candidate_id) == 64 and candidate_id != "0" * 64:
+                        ident = candidate_id
+                        identity_status = "AUTHORITATIVE"
+                except Exception:
+                    pass
+            else:
+                print(f"::warning::aer compute-identity failed (exit={proc.returncode}): {proc.stderr.strip()}")
+        elif require_runtime:
+            print("::error::Authoritative aer runtime (CLI or python3 -m aer) is required for shared-run identity generation.", file=sys.stderr)
+            raise SystemExit(2)
+
+        verdict = "PASS" if test_exit == 0 else "FAIL"
+        log_path = pathlib.Path("artifacts/shared/test.log")
+        log_digest = sha256_bytes(log_path.read_bytes()) if log_path.is_file() else ""
 
         ledger_entry = {
             "groupId": group_id,
-            "disposition": "EXECUTED",
+            "disposition": "EXECUTED" if test_exit == 0 else "UNSATISFIED",
             "executionCount": 1,
-            "verdict": "PASS",
+            "verdict": verdict,
             "identitySha256": ident,
+            "identityStatus": identity_status,
+            "identitySpec": spec,
+            "reuseEligible": (verdict == "PASS" and identity_status == "AUTHORITATIVE"),
             "testedTreeSha": tree_sha,
             "testedCommitSha": commit_sha,
             "runId": run_id,
@@ -126,13 +269,24 @@ runs:
             "producerAttempt": attempt,
             "consumerAttempt": attempt,
             "flakyObserved": False,
-            "retryObservability": "OBSERVED_ZERO",
+            "retryObservability": retry_obs,
+            "logDigest": log_digest,
         }
         with open("artifacts/shared/shared-result.json", "w", encoding="utf-8") as fh:
             json.dump(ledger_entry, fh, indent=2, sort_keys=True)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
             fh.write(f"identity_sha256={ident}\n")
-        print(f"AER_SHARED_EXECUTED_ONCE group={group_id} identity={ident[:16]} tree={tree_sha[:12]}")
+            fh.write(f"identity_status={identity_status}\n")
+        print(
+            f"AER_SHARED_EXECUTED_ONCE group={group_id} verdict={verdict} "
+            f"identity_status={identity_status} identity={(ident[:16] if ident else 'unavailable')} "
+            f"tree={tree_sha[:12]}"
+        )
+        if test_exit != 0:
+            raise SystemExit(test_exit)
+        if require_runtime and identity_status != "AUTHORITATIVE":
+            print("::error::Authoritative identitySha256 was not produced; refusing to emit empty identity.", file=sys.stderr)
+            raise SystemExit(2)
         PY
 
     - name: Upload attempt-scoped L1 shared evidence
