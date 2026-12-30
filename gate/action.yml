@@ -47,10 +47,25 @@ inputs:
     description: 'Optional authoritative 64-hex computation identity of the independent AER job'
     required: false
     default: ''
+  runtime-version:
+    description: 'Exact AER runtime release tag used when auto-installing compiled binary'
+    required: false
+    default: 'v0.2.4-rc.2'
+  release-repo:
+    description: 'GitHub repository hosting approved compiled aer release assets'
+    required: false
+    default: 'frank8ai/aer-verify-action'
 
 runs:
   using: 'composite'
   steps:
+    - name: Ensure approved AER standalone runtime is installed
+      shell: bash
+      env:
+        AER_RUNTIME_VERSION: ${{ inputs.runtime-version }}
+        AER_RELEASE_REPO: ${{ inputs.release-repo }}
+      run: bash "${{ github.action_path }}/../scripts/install_runtime.sh"
+
     - name: Download L1 shared evidence
       if: inputs.shared-result == 'success'
       uses: actions/download-artifact@v4

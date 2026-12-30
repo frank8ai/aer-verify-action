@@ -23,9 +23,13 @@ inputs:
     required: false
     default: ''
   runtime-version:
-    description: 'Optional explicit AER runtime version string (falls back to aer --version or unobserved)'
+    description: 'Exact AER runtime release tag used when auto-installing compiled binary (falls back to aer on PATH if already present)'
     required: false
-    default: ''
+    default: 'v0.2.4-rc.2'
+  release-repo:
+    description: 'GitHub repository hosting approved compiled aer release assets'
+    required: false
+    default: 'frank8ai/aer-verify-action'
   retry-observability:
     description: 'Explicit observed retry state (OBSERVED_ZERO, OBSERVED_NONZERO, UNKNOWN)'
     required: false
@@ -58,6 +62,14 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: Ensure approved AER standalone runtime is installed
+      if: inputs.require-runtime == 'true'
+      shell: bash
+      env:
+        AER_RUNTIME_VERSION: ${{ inputs.runtime-version }}
+        AER_RELEASE_REPO: ${{ inputs.release-repo }}
+      run: bash "${{ github.action_path }}/../scripts/install_runtime.sh"
+
     - name: Pin exact commit and tree SHA
       id: pin
       shell: bash

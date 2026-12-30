@@ -56,8 +56,18 @@ class SingleDagTemplateTests(unittest.TestCase):
     def test_no_mutable_main_or_old_v023_in_template(self) -> None:
         self.assertNotIn("@main", self.raw)
         self.assertNotIn("v0.2.3", self.raw)
-        self.assertIn("v0.2.4-rc.1", self.raw)
+        self.assertIn("v0.2.4-rc.2", self.raw)
         self.assertIn("producer-attempt:", self.raw)
+        self.assertIn("aer-producer-attempt:", self.raw)
+
+    def test_reference_workflow_uses_approved_release_not_private_git_pip(self) -> None:
+        ref_wf = (REPO_ROOT / ".github" / "workflows" / "l1-reference-verify.yml").read_text(encoding="utf-8")
+        self.assertNotIn("git+https://github.com/aer-runtime/aer-runtime.git", ref_wf)
+        installer = REPO_ROOT / "scripts" / "install_runtime.sh"
+        self.assertTrue(installer.is_file())
+        inst_raw = installer.read_text(encoding="utf-8")
+        self.assertIn("sha256sum -c --strict", inst_raw)
+        self.assertIn("frank8ai/aer-verify-action", inst_raw)
 
     def test_shared_run_has_no_fallback_hash_or_zero_placeholders(self) -> None:
         shared_action = (REPO_ROOT / "shared-run" / "action.yml").read_text(encoding="utf-8")

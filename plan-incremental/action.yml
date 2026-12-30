@@ -42,6 +42,14 @@ inputs:
     description: 'Fail closed if authoritative aer runtime is unavailable'
     required: false
     default: 'true'
+  runtime-version:
+    description: 'Exact AER runtime release tag used when auto-installing compiled binary'
+    required: false
+    default: 'v0.2.4-rc.2'
+  release-repo:
+    description: 'GitHub repository hosting approved compiled aer release assets'
+    required: false
+    default: 'frank8ai/aer-verify-action'
 
 outputs:
   plan-path:
@@ -66,6 +74,14 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: Ensure approved AER standalone runtime is installed
+      if: inputs.require-runtime == 'true'
+      shell: bash
+      env:
+        AER_RUNTIME_VERSION: ${{ inputs.runtime-version }}
+        AER_RELEASE_REPO: ${{ inputs.release-repo }}
+      run: bash "${{ github.action_path }}/../scripts/install_runtime.sh"
+
     - name: Run authoritative AER incremental planner
       id: plan
       shell: bash

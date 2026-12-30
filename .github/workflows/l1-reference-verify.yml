@@ -36,8 +36,6 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: python3 -m pip install -q pyyaml
-      - name: Install authoritative aer runtime from PR #331 controlled SHA
-        run: python3 -m pip install -q "git+https://github.com/aer-runtime/aer-runtime.git@f404da19cde35222e8662f36bf6ed8eb92656bf5"
       - id: shared
         uses: ./shared-run
         with:
@@ -90,8 +88,6 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Install authoritative aer runtime from PR #331 controlled SHA
-        run: python3 -m pip install -q "git+https://github.com/aer-runtime/aer-runtime.git@f404da19cde35222e8662f36bf6ed8eb92656bf5"
       - uses: ./gate
         with:
           gate-name: CI
@@ -112,8 +108,6 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Install authoritative aer runtime from PR #331 controlled SHA
-        run: python3 -m pip install -q "git+https://github.com/aer-runtime/aer-runtime.git@f404da19cde35222e8662f36bf6ed8eb92656bf5"
       - uses: ./gate
         with:
           gate-name: AER Verify
