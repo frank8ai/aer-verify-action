@@ -50,6 +50,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       aer_producer_attempt: ${{ steps.audit.outputs.aer_producer_attempt }}
+      aer_verdict: ${{ steps.audit.outputs.aer_verdict }}
+      aer_identity: ${{ steps.audit.outputs.aer_identity }}
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -74,8 +76,11 @@ jobs:
           set -e
           test "$RC_CRASH" -eq 2
           test "$RC_MISSING" -eq 2
+          AER_AUDIT_ID="$(printf 'aer-contract-audit/v1:%s:%s:%s' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" | sha256sum | awk '{print $1}')"
           echo "aer_producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-          echo "FAIL_CLOSED_AUDIT_PASS (crashed_exit=$RC_CRASH, missing_exit=$RC_MISSING)"
+          echo "aer_verdict=PASS" >> "$GITHUB_OUTPUT"
+          echo "aer_identity=${AER_AUDIT_ID}" >> "$GITHUB_OUTPUT"
+          echo "FAIL_CLOSED_AUDIT_PASS (crashed_exit=$RC_CRASH, missing_exit=$RC_MISSING, id=${AER_AUDIT_ID:0:16})"
 
   ci-gate:
     name: CI
@@ -118,4 +123,7 @@ jobs:
           producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
           require-aer: 'true'
           aer-result: ${{ needs.action-contract-audit.result }}
+          aer-verdict: ${{ needs.action-contract-audit.outputs.aer_verdict }}
           aer-producer-attempt: ${{ needs.action-contract-audit.outputs.aer_producer_attempt }}
+          aer-identity: ${{ needs.action-contract-audit.outputs.aer_identity }}
+          auto-merge: 'false'

@@ -2,8 +2,9 @@ name: AER Unified Verify
 
 # Zero-Friction Single-DAG Template (Copy once, never maintain custom dedup scripts)
 # Edit ONLY `test-command` (and optional `docker-image`).
-# B5 RELEASE NOTE: Pinned to synchronized immutable release `v0.2.4` containing
-# aer-runtime#331. Replace with the next immutable release tag or full commit SHA on upgrade.
+# RELEASE PIN NOTE: Pinned to synchronized immutable release `v0.2.4` until v0.2.5
+# is published; CLOSE-03 will replace all `v0.2.4` pins with the immutable v0.2.5
+# release tag or full commit SHA carrying CLOSE-02 L1 shared-evidence wiring.
 # Do NOT switch back to mutable branch refs or legacy releases.
 
 concurrency:
@@ -17,6 +18,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force_full_ci:
+        description: 'Force full independent verification (disable L1 shared-evidence reuse)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +39,7 @@ jobs:
       tested_tree_sha: ${{ steps.shared.outputs.tested-tree-sha }}
       identity_sha256: ${{ steps.shared.outputs.identity-sha256 }}
       identity_status: ${{ steps.shared.outputs.identity-status }}
+      image_digest: ${{ steps.shared.outputs.image-digest }}
       producer_attempt: ${{ steps.shared.outputs.producer-attempt }}
       artifact_name: ${{ steps.shared.outputs.artifact-name }}
     steps:
@@ -42,15 +50,24 @@ jobs:
         with:
           group-id: unit
           test-command: "python3 -m pytest -q"
+          contract-path: '.aer/acceptance/default.yml'
+          docker-image: 'python:3.12-slim'
+          runtime-version: 'v0.2.4'
           retention-days: 7
 
   aer-differential:
     name: AER Independent Differential Acceptance
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    needs: [shared-tests]
+    if: (success() || failure()) && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
       verdict: ${{ steps.aer.outputs.verdict }}
+      identity: ${{ steps.aer.outputs.identity }}
+      reused_count: ${{ steps.aer.outputs.reused-count }}
+      executed_count: ${{ steps.aer.outputs.executed-count }}
+      fallback_count: ${{ steps.aer.outputs.fallback-count }}
+      fallback_reason: ${{ steps.aer.outputs.fallback-reason }}
       producer_attempt: ${{ steps.attempt.outputs.producer_attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -58,13 +75,24 @@ jobs:
       - id: attempt
         shell: bash
         run: echo "producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - id: download-shared
+        if: needs.shared-tests.result == 'success' && inputs.force_full_ci != true && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.shared-tests.outputs.artifact_name }}
+          path: artifacts/shared
       - id: aer
         uses: frank8ai/aer-verify-action@v0.2.4
         env: { GIT_NO_REPLACE_OBJECTS: '1', GH_TOKEN: '${{ github.token }}', GITHUB_TOKEN: '${{ github.token }}' }
         with:
           version: 'v0.2.4'
-          docker-image: 'python:3.12-slim'
+          docker-image: ${{ needs.shared-tests.outputs.image_digest || 'python:3.12-slim' }}
           contract-path: '.aer/acceptance/default.yml'
+          shared-evidence-path: ${{ (needs.shared-tests.result == 'success' && inputs.force_full_ci != true && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'artifacts/shared/shared-result.json' || '' }}
+          run-id: '${{ github.run_id }}'
+          consumer-attempt: '${{ github.run_attempt }}'
+          force-full: ${{ (inputs.force_full_ci == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'true' || 'false' }}
 
   ci-gate:
     name: CI
@@ -88,6 +116,9 @@ jobs:
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: frank8ai/aer-verify-action/gate@v0.2.4
         with:
@@ -101,3 +132,10 @@ jobs:
           aer-result: ${{ needs.aer-differential.result }}
           aer-verdict: ${{ needs.aer-differential.outputs.verdict }}
           aer-producer-attempt: ${{ needs.aer-differential.outputs.producer_attempt }}
+          aer-identity: ${{ needs.aer-differential.outputs.identity }}
+          aer-reused-count: ${{ needs.aer-differential.outputs.reused_count }}
+          aer-executed-count: ${{ needs.aer-differential.outputs.executed_count }}
+          aer-fallback-count: ${{ needs.aer-differential.outputs.fallback_count }}
+          aer-fallback-reason: ${{ needs.aer-differential.outputs.fallback_reason }}
+          auto-merge: ${{ vars.AER_AUTO_MERGE_ENABLED != 'false' && vars.AER_AUTO_MERGE_KILL_SWITCH != 'true' && 'true' || 'false' }}
+          auto-merge-tier: ${{ vars.AER_AUTO_MERGE_TIER || 'docs-deps-config' }}
