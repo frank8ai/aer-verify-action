@@ -67,6 +67,10 @@ inputs:
     description: 'GitHub native auto-merge method (squash, merge, rebase)'
     required: false
     default: 'squash'
+  auto-merge-kill-switch:
+    description: 'Emergency kill switch to immediately stop auto-merge (true/false)'
+    required: false
+    default: 'false'
 
 outputs:
   auto-merge-status:
@@ -356,7 +360,7 @@ runs:
         AUTO_MERGE_ENABLED: ${{ inputs.auto-merge }}
         AUTO_MERGE_TIER: ${{ inputs.auto-merge-tier }}
         AUTO_MERGE_METHOD: ${{ inputs.auto-merge-method }}
-        AER_AUTO_MERGE_KILL_SWITCH: ${{ vars.AER_AUTO_MERGE_KILL_SWITCH || 'false' }}
+        AER_AUTO_MERGE_KILL_SWITCH: ${{ inputs.auto-merge-kill-switch }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
