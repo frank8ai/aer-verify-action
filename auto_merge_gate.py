@@ -188,6 +188,8 @@ def evaluate_auto_merge_gate(
     branch_protection: Mapping[str, Any] | None,
     rulesets_status: int = 404,
     rulesets: Sequence[Mapping[str, Any]] | None = None,
+    branch_rules_status: int = 404,
+    branch_rules: Sequence[Mapping[str, Any]] | None = None,
 ) -> AutoMergeDecision:
     now_ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     tier_cfg = (configured_tier or "docs-deps-config").strip().lower()
@@ -367,7 +369,16 @@ def evaluate_auto_merge_gate(
 
     has_active_protection = False
     has_required_checks = False
-    if branch_protection_status == 200 and isinstance(branch_protection, Mapping):
+    # Prefer /repos/{repo}/rules/branches/{branch} (works with standard GITHUB_TOKEN contents:read)
+    if branch_rules_status == 200 and isinstance(branch_rules, Sequence) and len(branch_rules) > 0:
+        has_active_protection = True
+        for rule in branch_rules:
+            if isinstance(rule, Mapping) and rule.get("type") == "required_status_checks":
+                params = rule.get("parameters") or {}
+                checks = params.get("required_status_checks") or []
+                if checks:
+                    has_required_checks = True
+    elif branch_protection_status == 200 and isinstance(branch_protection, Mapping):
         has_active_protection = True
         rsc = branch_protection.get("required_status_checks")
         if isinstance(rsc, Mapping):
@@ -376,7 +387,7 @@ def evaluate_auto_merge_gate(
             ]
             if contexts:
                 has_required_checks = True
-    elif branch_protection_status == 403:
+    elif branch_protection_status == 403 or branch_rules_status == 403:
         repo_blockers.append("BRANCH_PROTECTION_FORBIDDEN_403")
     elif branch_protection_status == 404:
         # Check if active repository rulesets protect the default branch instead
@@ -465,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
     bp_data = None
     rs_status = 0
     rs_data = None
+    br_status = 0
+    br_data = None
 
     if args.event_name == "pull_request" and pr_num and args.repo and policy_enabled and not kill_switch:
         st, pr_payload = _gh_api_get(api_base, f"/repos/{args.repo}/pulls/{pr_num}", token)
@@ -477,13 +490,19 @@ def main(argv: list[str] | None = None) -> int:
             rst, repo_payload = _gh_api_get(api_base, f"/repos/{args.repo}", token)
             if rst == 200 and isinstance(repo_payload, dict):
                 repo_info = repo_payload
-            bp_status, bp_data = _gh_api_get(
-                api_base, f"/repos/{args.repo}/branches/{target_branch}/protection", token
+            br_status, br_payload = _gh_api_get(
+                api_base, f"/repos/{args.repo}/rules/branches/{target_branch}", token
             )
-            if bp_status == 404:
-                rs_status, rs_payload = _gh_api_get(api_base, f"/repos/{args.repo}/rulesets", token)
-                if isinstance(rs_payload, list):
-                    rs_data = rs_payload
+            if isinstance(br_payload, list):
+                br_data = br_payload
+            if not (br_status == 200 and br_data):
+                bp_status, bp_data = _gh_api_get(
+                    api_base, f"/repos/{args.repo}/branches/{target_branch}/protection", token
+                )
+                if bp_status == 404:
+                    rs_status, rs_payload = _gh_api_get(api_base, f"/repos/{args.repo}/rulesets", token)
+                    if isinstance(rs_payload, list):
+                        rs_data = rs_payload
 
     decision = evaluate_auto_merge_gate(
         event_name=args.event_name,
@@ -504,6 +523,8 @@ def main(argv: list[str] | None = None) -> int:
         branch_protection=bp_data if isinstance(bp_data, dict) else None,
         rulesets_status=rs_status,
         rulesets=rs_data,
+        branch_rules_status=br_status,
+        branch_rules=br_data,
     )
 
     final_doc = decision.to_dict()
