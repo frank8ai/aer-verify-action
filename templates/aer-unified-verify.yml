@@ -2,7 +2,7 @@ name: AER Unified Verify
 
 # Zero-Friction Single-DAG Template (Copy once, never maintain custom dedup scripts)
 # Edit ONLY `test-command` (and optional `docker-image`).
-# B5 RELEASE NOTE: Pinned to synchronized immutable release `v0.2.4-rc.2` containing
+# B5 RELEASE NOTE: Pinned to synchronized immutable release `v0.2.4` containing
 # aer-runtime#331. Replace with the next immutable release tag or full commit SHA on upgrade.
 # Do NOT switch back to mutable branch refs or legacy releases.
 
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0, persist-credentials: false }
       - id: shared
-        uses: frank8ai/aer-verify-action/shared-run@v0.2.4-rc.2
+        uses: frank8ai/aer-verify-action/shared-run@v0.2.4
         with:
           group-id: unit
           test-command: "python3 -m pytest -q"
@@ -59,10 +59,10 @@ jobs:
         shell: bash
         run: echo "producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - id: aer
-        uses: frank8ai/aer-verify-action@v0.2.4-rc.2
+        uses: frank8ai/aer-verify-action@v0.2.4
         env: { GIT_NO_REPLACE_OBJECTS: '1', GH_TOKEN: '${{ github.token }}', GITHUB_TOKEN: '${{ github.token }}' }
         with:
-          version: 'v0.2.4-rc.2'
+          version: 'v0.2.4'
           docker-image: 'python:3.12-slim'
           contract-path: '.aer/acceptance/default.yml'
 
@@ -73,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: frank8ai/aer-verify-action/gate@v0.2.4-rc.2
+      - uses: frank8ai/aer-verify-action/gate@v0.2.4
         with:
           gate-name: CI
           shared-result: ${{ needs.shared-tests.result }}
@@ -89,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: frank8ai/aer-verify-action/gate@v0.2.4-rc.2
+      - uses: frank8ai/aer-verify-action/gate@v0.2.4
         with:
           gate-name: AER Verify
           shared-result: ${{ needs.shared-tests.result }}
