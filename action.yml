@@ -23,6 +23,10 @@ inputs:
     description: 'Optional GitHub Actions consumer attempt passed through to aer accept --consumer-attempt'
     required: false
     default: ''
+  force-full:
+    description: 'Disable L1 shared-evidence consumption and execute all candidate obligations independently'
+    required: false
+    default: 'false'
   contract-path:
     description: 'Path to trusted acceptance contract relative to repository root (defaults to searching .aer/acceptance/*.yml)'
     required: false
@@ -51,6 +55,9 @@ outputs:
   reasons:
     description: 'Causal reasons for verdict'
     value: ${{ steps.run-aer.outputs.reasons }}
+  identity:
+    description: 'Authoritative 64-hex computation identity emitted by aer accept (empty if unavailable)'
+    value: ${{ steps.run-aer.outputs.identity }}
 
 runs:
   using: 'composite'
@@ -129,6 +136,7 @@ runs:
         INPUT_SHARED_EVIDENCE_PATH: ${{ inputs.shared-evidence-path }}
         INPUT_RUN_ID: ${{ inputs.run-id }}
         INPUT_CONSUMER_ATTEMPT: ${{ inputs.consumer-attempt }}
+        INPUT_FORCE_FULL: ${{ inputs.force-full }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         ACTION_PATH: ${{ github.action_path }}
@@ -198,7 +206,16 @@ runs:
           EXIT_CODE=0
         else
           SHARED_ARGS=()
-          if [ -n "$INPUT_SHARED_EVIDENCE_PATH" ]; then
+          EFFECTIVE_FORCE_FULL="${INPUT_FORCE_FULL:-false}"
+          case "${CI_DISABLE_REUSE:-false}" in
+            1|true|TRUE|yes|YES) EFFECTIVE_FORCE_FULL="true" ;;
+          esac
+          case "${AER_FORCE_FULL_CI:-false}" in
+            1|true|TRUE|yes|YES) EFFECTIVE_FORCE_FULL="true" ;;
+          esac
+          if [ "$EFFECTIVE_FORCE_FULL" = "true" ]; then
+            echo "Force-full override active: omitting --shared-evidence so all candidate obligations execute independently."
+          elif [ -n "$INPUT_SHARED_EVIDENCE_PATH" ]; then
             SHARED_ARGS+=(--shared-evidence "$INPUT_SHARED_EVIDENCE_PATH")
             EFFECTIVE_RUN_ID="${INPUT_RUN_ID:-${GITHUB_RUN_ID:-}}"
             EFFECTIVE_ATTEMPT="${INPUT_CONSUMER_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-}}"
@@ -209,6 +226,10 @@ runs:
               SHARED_ARGS+=(--consumer-attempt "$EFFECTIVE_ATTEMPT")
             fi
           fi
+          VALIDATOR_ARGS=()
+          if [ -n "$INPUT_VERSION" ]; then
+            VALIDATOR_ARGS+=(--validator-version "$INPUT_VERSION")
+          fi
           # Run AER in customer_code_mode with Docker sandbox driver
           set +e
           aer accept \
@@ -217,6 +238,7 @@ runs:
             --candidate "$HEAD_SHA" \
             "${CONTRACT_ARGS[@]}" \
             "${SHARED_ARGS[@]}" \
+            "${VALIDATOR_ARGS[@]}" \
             --sandbox-driver docker \
             --customer-code \
             --docker-image "$INPUT_DOCKER_IMAGE" \
@@ -243,6 +265,20 @@ runs:
           --github-output "${GITHUB_OUTPUT:-}"
         ADMISSIBILITY_EXIT=$?
         set -e
+
+        if [ -f "$EVIDENCE" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+          python3 - "$EVIDENCE" "$GITHUB_OUTPUT" <<'PYID'
+        import json, re, sys
+        try:
+            doc = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+            ident = str((doc.get("executionMetrics") or {}).get("acceptanceIdentitySha256") or "").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{64}", ident) and ident != "0" * 64:
+                with open(sys.argv[2], "a", encoding="utf-8") as fh:
+                    fh.write(f"identity={ident}\n")
+        except Exception:
+            pass
+        PYID
+        fi
 
         # Verdict Mapping (decided by validate_evidence.py):
         # PASS -> 0 (success)

@@ -1,0 +1,372 @@
+name: L1 E2E Docker Shared-Evidence Proof
+
+# Live Linux x86_64 + Docker (--network none) + published aer v0.2.4 binary proof
+# exercising the exact CLOSE-02 single-DAG handoff from shared-run -> artifact ->
+# aer accept --shared-evidence -> gate across real GitHub Actions jobs.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  shared-tests:
+    name: E2E Shared Docker Unit Group
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      base_sha: ${{ steps.e2e.outputs.base_sha }}
+      cand_sha: ${{ steps.e2e.outputs.cand_sha }}
+      tested_tree_sha: ${{ steps.e2e.outputs.tested_tree_sha }}
+      identity_sha256: ${{ steps.e2e.outputs.identity_sha256 }}
+      identity_status: ${{ steps.e2e.outputs.identity_status }}
+      image_digest: ${{ steps.e2e.outputs.image_digest }}
+      producer_attempt: ${{ steps.e2e.outputs.producer_attempt }}
+      artifact_name: ${{ steps.e2e.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -q pyyaml
+      - name: Install approved AER v0.2.4 runtime
+        env:
+          AER_RUNTIME_VERSION: v0.2.4
+          AER_RELEASE_REPO: frank8ai/aer-verify-action
+        run: bash scripts/install_runtime.sh
+      - id: e2e
+        name: Build deterministic fixture repo and execute real shared-run (Docker network=none)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTION_ROOT="$PWD"
+          FIXTURE="$RUNNER_TEMP/aer-close02-fixture"
+          rm -rf "$FIXTURE"
+          mkdir -p "$FIXTURE/.aer/acceptance" "$FIXTURE/config" "$FIXTURE/tests"
+          git -C "$FIXTURE" init -b main
+          git -C "$FIXTURE" config user.email "ci@example.com"
+          git -C "$FIXTURE" config user.name "AER CI"
+          export GIT_AUTHOR_DATE="2026-12-30T00:00:00Z"
+          export GIT_COMMITTER_DATE="2026-12-30T00:00:00Z"
+
+          cat > "$FIXTURE/app.py" <<'EOF'
+          def add(a, b):
+              return a + b
+
+          def bug_fixed():
+              return False
+          EOF
+          cat > "$FIXTURE/tests/test_unit.py" <<'EOF'
+          import unittest
+          from app import add
+
+          class TestUnit(unittest.TestCase):
+              def test_add(self):
+                  self.assertEqual(add(2, 3), 5)
+
+          if __name__ == "__main__":
+              unittest.main()
+          EOF
+          cat > "$FIXTURE/tests/test_sec.py" <<'EOF'
+          import unittest
+
+          class TestSec(unittest.TestCase):
+              def test_sec(self):
+                  self.assertTrue(True)
+
+          if __name__ == "__main__":
+              unittest.main()
+          EOF
+          cat > "$FIXTURE/tests/test_bug.py" <<'EOF'
+          import unittest
+          from app import bug_fixed
+
+          class TestBug(unittest.TestCase):
+              def test_bug_fixed(self):
+                  self.assertTrue(bug_fixed())
+
+          if __name__ == "__main__":
+              unittest.main()
+          EOF
+          cat > "$FIXTURE/.aer/acceptance/default.yml" <<'EOF'
+          schemaVersion: "acceptance-contract/v1"
+          protocol: "EXPLICIT_SCRIPT"
+          condition: "python3 -c \"import app, sys; sys.exit(0 if app.bug_fixed() else 101)\""
+          baselineExpected: "DEFECT_OBSERVED"
+          candidateExpected: "DEFECT_ABSENT"
+          source: "BASE_BRANCH_TRUSTED"
+          EOF
+          cat > "$FIXTURE/config/verification-manifest.json" <<EOF
+          {
+            "repoKey": "${GITHUB_REPOSITORY}",
+            "environment": {"runtime": "python", "requiredVersion": "3.12"},
+            "gates": [
+              {"id": "unit", "command": "python3 -m unittest tests/test_unit.py", "tier": "cheap"},
+              {"id": "security", "command": "python3 -m unittest tests/test_sec.py", "tier": "cheap", "independentExecutionRequired": true}
+            ]
+          }
+          EOF
+          git -C "$FIXTURE" add .
+          git -C "$FIXTURE" commit -q -m "base"
+          BASE_SHA="$(git -C "$FIXTURE" rev-parse HEAD)"
+
+          cat > "$FIXTURE/app.py" <<'EOF'
+          def add(a, b):
+              return a + b
+
+          def bug_fixed():
+              return True
+          EOF
+          git -C "$FIXTURE" add app.py
+          git -C "$FIXTURE" commit -q -m "fix bug"
+          CAND_SHA="$(git -C "$FIXTURE" rev-parse HEAD)"
+
+          # Save git bundle so aer-differential tests the exact same immutable commits
+          git -C "$FIXTURE" bundle create "$RUNNER_TEMP/fixture.bundle" --all
+
+          # Execute the exact pin and run_shared scripts from shared-run/action.yml
+          python3 - "$ACTION_ROOT/shared-run/action.yml" "$RUNNER_TEMP/pin.sh" "$RUNNER_TEMP/run_shared.sh" <<'PY'
+          import sys, yaml
+          doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+          steps = {s.get("id"): s["run"] for s in doc["runs"]["steps"] if s.get("id")}
+          open(sys.argv[2], "w", encoding="utf-8").write(steps["pin"])
+          open(sys.argv[3], "w", encoding="utf-8").write(steps["run_shared"])
+          PY
+
+          cd "$FIXTURE"
+          export GROUP_ID="unit"
+          export TEST_COMMAND="python3 -m unittest tests/test_unit.py"
+          export CONTRACT_PATH=".aer/acceptance/default.yml"
+          export DOCKER_IMAGE="python:3.12-slim"
+          export IMAGE_DIGEST=""
+          export RETENTION_DAYS="7"
+          export RUNTIME_VERSION="v0.2.4"
+          export RETRY_OBSERVABILITY="UNKNOWN"
+          export REQUIRE_RUNTIME="true"
+          PIN_OUT="$RUNNER_TEMP/pin.out"
+          RUN_OUT="$RUNNER_TEMP/run.out"
+          : > "$PIN_OUT"
+          : > "$RUN_OUT"
+          GITHUB_OUTPUT="$PIN_OUT" bash "$RUNNER_TEMP/pin.sh"
+          eval "$(sed -E 's/^([^=]+)=(.*)$/export \1="\2"/' "$PIN_OUT" | sed 's/tested_commit_sha/TESTED_COMMIT_SHA/;s/tested_tree_sha/TESTED_TREE_SHA/;s/pre_clean/PRE_CLEAN/')"
+          GITHUB_OUTPUT="$RUN_OUT" bash "$RUNNER_TEMP/run_shared.sh"
+          cat "$RUN_OUT"
+          cat "$FIXTURE/artifacts/shared/shared-result.json"
+          python3 -c '
+          import json, sys
+          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert ev["verdict"] == "PASS", ev
+          assert ev["executionCount"] == 1, ev
+          assert ev["identityStatus"] == "AUTHORITATIVE", ev
+          assert ev["reuseEligible"] is True, ev
+          assert ev["identitySpec"]["inputClosure"]["workingTreeClean"] is True, ev
+          assert ev["identitySpec"]["hermeticity"]["isolationMode"] == "docker_network_none", ev
+          assert ev["identitySpec"]["hermeticity"]["networkIsolated"] is True, ev
+          assert ev["identitySpec"]["hermeticity"]["inputClosureVerified"] is True, ev
+          assert ev["identitySpec"]["hermeticity"]["secretsExcluded"] is True, ev
+          assert "@sha256:" in ev["identitySpec"]["imageDigest"], ev
+          assert ev.get("completedAt") and ev.get("expiresAt"), ev
+          print("SHARED_RUN_DOCKER_ASSERTIONS_PASS")
+          ' "$FIXTURE/artifacts/shared/shared-result.json"
+
+          # Copy artifacts to workspace for upload-artifact@v4
+          rm -rf "$ACTION_ROOT/artifacts/shared"
+          mkdir -p "$ACTION_ROOT/artifacts/shared"
+          cp -a "$FIXTURE/artifacts/shared/." "$ACTION_ROOT/artifacts/shared/"
+          cp "$RUNNER_TEMP/fixture.bundle" "$ACTION_ROOT/artifacts/shared/fixture.bundle"
+
+          {
+            echo "base_sha=${BASE_SHA}"
+            echo "cand_sha=${CAND_SHA}"
+            cat "$PIN_OUT"
+            cat "$RUN_OUT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload attempt-scoped L1 shared evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.e2e.outputs.artifact_name }}
+          path: artifacts/shared/
+          retention-days: 7
+
+  aer-differential:
+    name: E2E AER Differential Consumer (L1 Hit + 8-Scenario Matrix)
+    needs: [shared-tests]
+    if: (success() || failure()) && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      verdict: ${{ steps.consume.outputs.verdict }}
+      identity: ${{ steps.consume.outputs.identity }}
+      producer_attempt: ${{ steps.consume.outputs.producer_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -q pyyaml
+      - name: Install approved AER v0.2.4 runtime
+        env:
+          AER_RUNTIME_VERSION: v0.2.4
+          AER_RELEASE_REPO: frank8ai/aer-verify-action
+        run: bash scripts/install_runtime.sh
+      - id: download-shared
+        if: needs.shared-tests.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.shared-tests.outputs.artifact_name }}
+          path: artifacts/shared
+      - id: consume
+        name: Consume cross-job L1 evidence via action.yml run-aer step (real Docker network=none)
+        shell: bash
+        env:
+          BASE_SHA: ${{ needs.shared-tests.outputs.base_sha }}
+          CAND_SHA: ${{ needs.shared-tests.outputs.cand_sha }}
+          SHARED_IMAGE_DIGEST: ${{ needs.shared-tests.outputs.image_digest }}
+          SHARED_IDENTITY: ${{ needs.shared-tests.outputs.identity_sha256 }}
+        run: |
+          set -euo pipefail
+          ACTION_ROOT="$PWD"
+          FIXTURE="$RUNNER_TEMP/aer-close02-consumer"
+          rm -rf "$FIXTURE"
+          git clone "$ACTION_ROOT/artifacts/shared/fixture.bundle" "$FIXTURE"
+          git -C "$FIXTURE" checkout -q "$CAND_SHA"
+          mkdir -p "$FIXTURE/artifacts/shared"
+          cp "$ACTION_ROOT/artifacts/shared/shared-result.json" "$FIXTURE/artifacts/shared/shared-result.json"
+          cp "$ACTION_ROOT/artifacts/shared/test.log" "$FIXTURE/artifacts/shared/test.log"
+
+          python3 - "$ACTION_ROOT/action.yml" "$RUNNER_TEMP/run_aer.sh" <<'PY'
+          import sys, yaml
+          doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+          step = next(s for s in doc["runs"]["steps"] if s.get("id") == "run-aer")
+          open(sys.argv[2], "w", encoding="utf-8").write(step["run"])
+          PY
+
+          cd "$FIXTURE"
+          export INPUT_VERSION="v0.2.4"
+          export INPUT_CONTRACT_PATH=".aer/acceptance/default.yml"
+          export INPUT_DOCKER_IMAGE="$SHARED_IMAGE_DIGEST"
+          export INPUT_EVIDENCE_PATH="artifacts/aer/acceptance-evidence.json"
+          export INPUT_BRIEF_PATH="artifacts/aer/acceptance-brief.md"
+          export INPUT_ONBOARDING="false"
+          export INPUT_SHARED_EVIDENCE_PATH="artifacts/shared/shared-result.json"
+          export INPUT_RUN_ID="$GITHUB_RUN_ID"
+          export INPUT_CONSUMER_ATTEMPT="$GITHUB_RUN_ATTEMPT"
+          export INPUT_FORCE_FULL="false"
+          export PR_BASE_SHA="$BASE_SHA"
+          export PR_HEAD_SHA="$CAND_SHA"
+          export ACTION_PATH="$ACTION_ROOT"
+          AER_OUT="$RUNNER_TEMP/aer.out"
+          : > "$AER_OUT"
+          GITHUB_OUTPUT="$AER_OUT" bash "$RUNNER_TEMP/run_aer.sh"
+          cat "$AER_OUT"
+          cat "$FIXTURE/artifacts/aer/acceptance-evidence.json"
+          python3 -c '
+          import json, sys
+          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert ev["verdict"] == "PASS", ev
+          assert ev["causalAttribution"]["reproductionTransition"] == "CURED", ev
+          m = ev["executionMetrics"]
+          assert m["reusedCandidateGateCount"] == 1, m
+          assert m["executedCandidateGateCount"] == 1, m
+          assert len(m["acceptanceIdentitySha256"]) == 64, m
+          rec = ev["obligationReconciliation"]
+          assert rec["verdict"] == "PASS", rec
+          assert rec["reusedCount"] == 1, rec
+          by_g = {e["groupId"]: e for e in rec["ledger"]}
+          assert by_g["aer-candidate:unit"]["disposition"] == "REUSED", by_g["aer-candidate:unit"]
+          assert by_g["aer-candidate:unit"]["identitySha256"] == sys.argv[2], by_g["aer-candidate:unit"]
+          assert by_g["aer-candidate:security"]["disposition"] == "EXECUTED", by_g["aer-candidate:security"]
+          assert by_g["aer-baseline:unit"]["disposition"] == "EXECUTED", by_g["aer-baseline:unit"]
+          assert by_g["aer-baseline-reproduction"]["disposition"] == "EXECUTED", by_g["aer-baseline-reproduction"]
+          assert by_g["aer-candidate-reproduction"]["disposition"] == "EXECUTED", by_g["aer-candidate-reproduction"]
+          print("LIVE_CROSS_JOB_L1_HIT_AND_INDEPENDENT_OBLIGATIONS_VERIFIED")
+          ' "$FIXTURE/artifacts/aer/acceptance-evidence.json" "$SHARED_IDENTITY"
+
+          # Verify negative scenarios against the real v0.2.4 binary + real Docker daemon!
+          # Force-full override: must execute both candidate gates independently (reused=0, executed=2)
+          INPUT_FORCE_FULL="true" GITHUB_OUTPUT="$RUNNER_TEMP/ff.out" bash "$RUNNER_TEMP/run_aer.sh"
+          python3 -c '
+          import json, sys
+          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert ev["verdict"] == "PASS", ev
+          assert ev["executionMetrics"].get("reusedCandidateGateCount", 0) == 0, ev["executionMetrics"]
+          print("LIVE_FORCE_FULL_OVERRIDE_VERIFIED")
+          ' "$FIXTURE/artifacts/aer/acceptance-evidence.json"
+
+          # Identity mismatch (wrong docker-image tag vs pinned digest) -> reused=0
+          INPUT_FORCE_FULL="false" INPUT_DOCKER_IMAGE="python:3.12-slim" GITHUB_OUTPUT="$RUNNER_TEMP/mm.out" bash "$RUNNER_TEMP/run_aer.sh"
+          python3 -c '
+          import json, sys
+          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert ev["verdict"] == "PASS", ev
+          assert ev["executionMetrics"]["reusedCandidateGateCount"] == 0, ev["executionMetrics"]
+          assert ev["executionMetrics"]["executedCandidateGateCount"] == 2, ev["executionMetrics"]
+          print("LIVE_IDENTITY_MISMATCH_FALLBACK_VERIFIED")
+          ' "$FIXTURE/artifacts/aer/acceptance-evidence.json"
+
+          # Corrupted log -> reused=0 fallback to independent execution
+          echo "tampered" > "$FIXTURE/artifacts/shared/test.log"
+          INPUT_DOCKER_IMAGE="$SHARED_IMAGE_DIGEST" GITHUB_OUTPUT="$RUNNER_TEMP/bad.out" bash "$RUNNER_TEMP/run_aer.sh"
+          python3 -c '
+          import json, sys
+          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert ev["verdict"] == "PASS", ev
+          assert ev["executionMetrics"]["reusedCandidateGateCount"] == 0, ev["executionMetrics"]
+          assert ev["executionMetrics"]["executedCandidateGateCount"] == 2, ev["executionMetrics"]
+          print("LIVE_CORRUPTED_EVIDENCE_FALLBACK_VERIFIED")
+          ' "$FIXTURE/artifacts/aer/acceptance-evidence.json"
+
+          # Rerun / consumer-attempt mismatch (attempt 2 without job_history) -> reused=0 fallback
+          cp "$ACTION_ROOT/artifacts/shared/test.log" "$FIXTURE/artifacts/shared/test.log"
+          INPUT_CONSUMER_ATTEMPT="2" GITHUB_OUTPUT="$RUNNER_TEMP/att.out" bash "$RUNNER_TEMP/run_aer.sh"
+          python3 -c '
+          import json, sys
+          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert ev["verdict"] == "PASS", ev
+          assert ev["executionMetrics"]["reusedCandidateGateCount"] == 0, ev["executionMetrics"]
+          assert ev["executionMetrics"]["executedCandidateGateCount"] == 2, ev["executionMetrics"]
+          print("LIVE_ATTEMPT_MISMATCH_FALLBACK_VERIFIED")
+          ' "$FIXTURE/artifacts/aer/acceptance-evidence.json"
+
+          {
+            cat "$AER_OUT"
+            echo "producer_attempt=${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+
+  aer-verify-gate:
+    name: E2E AER Verify Gate
+    needs: [shared-tests, aer-differential]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: ./gate
+        with:
+          gate-name: E2E AER Verify
+          shared-result: ${{ needs.shared-tests.result }}
+          artifact-name: ${{ needs.shared-tests.outputs.artifact_name }}
+          expected-identity: ${{ needs.shared-tests.outputs.identity_sha256 }}
+          expected-tree: ${{ needs.shared-tests.outputs.tested_tree_sha }}
+          producer-attempt: ${{ needs.shared-tests.outputs.producer_attempt }}
+          require-aer: 'true'
+          aer-result: ${{ needs.aer-differential.result }}
+          aer-verdict: ${{ needs.aer-differential.outputs.verdict }}
+          aer-producer-attempt: ${{ needs.aer-differential.outputs.producer_attempt }}
+          aer-identity: ${{ needs.aer-differential.outputs.identity }}

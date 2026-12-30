@@ -120,6 +120,54 @@ class SingleDagTemplateTests(unittest.TestCase):
         self.assertIn("no fallback hash allowed", raw)
         self.assertNotIn('b"aer-comp-id/v1\\x00"', raw)
 
+    def test_close02_template_wires_shared_evidence_into_aer_differential(self) -> None:
+        jobs = self.doc["jobs"]
+        aer_job = jobs["aer-differential"]
+        self.assertEqual(aer_job.get("needs"), ["shared-tests"])
+        self.assertIn("success() || failure()", aer_job["if"])
+        step_uses = [s.get("uses", "") for s in aer_job["steps"]]
+        self.assertTrue(any(u.startswith("actions/download-artifact@") for u in step_uses))
+        dl_step = next(s for s in aer_job["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
+        self.assertEqual(dl_step["with"]["name"], "${{ needs.shared-tests.outputs.artifact_name }}")
+        self.assertEqual(dl_step["with"]["path"], "artifacts/shared")
+        self.assertTrue(dl_step.get("continue-on-error"))
+        aer_step = next(s for s in aer_job["steps"] if s.get("id") == "aer")
+        aer_with = aer_step["with"]
+        self.assertIn("artifacts/shared/shared-result.json", str(aer_with["shared-evidence-path"]))
+        self.assertEqual(aer_with["run-id"], "${{ github.run_id }}")
+        self.assertEqual(aer_with["consumer-attempt"], "${{ github.run_attempt }}")
+        self.assertIn("force-full-ci", str(aer_with["force-full"]))
+        self.assertIn("needs.shared-tests.outputs.image_digest", str(aer_with["docker-image"]))
+        self.assertIn("image_digest", jobs["shared-tests"]["outputs"])
+        self.assertIn("aer-identity", jobs["aer-verify-gate"]["steps"][0]["with"])
+        self.assertIn("force_full_ci", self.doc[True]["workflow_dispatch"]["inputs"] if True in self.doc else self.doc["on"]["workflow_dispatch"]["inputs"])
+
+    def test_close02_shared_run_cleanliness_and_docker_isolation_contract(self) -> None:
+        shared_raw = (REPO_ROOT / "shared-run" / "action.yml").read_text(encoding="utf-8")
+        shared_doc = yaml.safe_load(shared_raw)
+        self.assertIn("docker-image", shared_doc["inputs"])
+        self.assertEqual(shared_doc["inputs"]["docker-image"]["default"], "")
+        self.assertIn("image-digest", shared_doc["outputs"])
+        pin_step = next(s for s in shared_doc["runs"]["steps"] if s.get("id") == "pin")
+        self.assertIn("git status --porcelain", pin_step["run"])
+        self.assertIn("PRE_CLEAN", shared_raw)
+        self.assertIn("completedAt", shared_raw)
+        self.assertIn("expiresAt", shared_raw)
+        self.assertIn("--network none", shared_raw)
+        self.assertIn("--cap-drop ALL", shared_raw)
+        self.assertIn("no-new-privileges:true", shared_raw)
+        self.assertIn("STAGE_DIR", shared_raw)
+
+    def test_close02_action_forwards_validator_version_and_force_full(self) -> None:
+        root_raw = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+        root_doc = yaml.safe_load(root_raw)
+        self.assertIn("force-full", root_doc["inputs"])
+        self.assertIn("identity", root_doc["outputs"])
+        self.assertIn("--validator-version", root_raw)
+        self.assertIn("CI_DISABLE_REUSE", root_raw)
+        self.assertIn("AER_FORCE_FULL_CI", root_raw)
+        self.assertIn("acceptanceIdentitySha256", root_raw)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,10 @@ inputs:
     description: 'Optional acceptance contract path used to compute contractSha256 from actual bytes'
     required: false
     default: '.aer/acceptance/default.yml'
+  docker-image:
+    description: 'Optional Docker image to execute inside an isolated network=none sandbox matching aer accept; empty runs on host (honestly marked host_unsealed)'
+    required: false
+    default: ''
   image-digest:
     description: 'Optional pinned container image digest (repo@sha256:...); never fabricated if unobserved'
     required: false
@@ -52,6 +56,9 @@ outputs:
   identity-status:
     description: 'AUTHORITATIVE or UNAVAILABLE_FALLBACK_FULL'
     value: ${{ steps.run_shared.outputs.identity_status }}
+  image-digest:
+    description: 'Resolved immutable Docker image reference (repo@sha256:...) when docker-image is used; empty on host execution'
+    value: ${{ steps.run_shared.outputs.image_digest }}
   producer-attempt:
     description: 'GitHub run attempt that produced this L1 evidence'
     value: ${{ steps.pin.outputs.producer_attempt }}
@@ -70,7 +77,7 @@ runs:
         AER_RELEASE_REPO: ${{ inputs.release-repo }}
       run: bash "${{ github.action_path }}/../scripts/install_runtime.sh"
 
-    - name: Pin exact commit and tree SHA
+    - name: Pin exact commit, tree SHA, and pre-run cleanliness
       id: pin
       shell: bash
       env:
@@ -79,9 +86,17 @@ runs:
         set -euo pipefail
         COMMIT_SHA="$(git rev-parse HEAD)"
         TREE_SHA="$(git rev-parse HEAD^{tree})"
+        # Capture working-tree cleanliness BEFORE creating artifacts/shared or running tests.
+        WT_STATUS="$(git status --porcelain)"
+        if [ -z "$WT_STATUS" ]; then
+          PRE_CLEAN="true"
+        else
+          PRE_CLEAN="false"
+        fi
         ART_NAME="aer-shared-${GROUP_ID}-${GITHUB_RUN_ID}-att-${GITHUB_RUN_ATTEMPT}"
         echo "tested_commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
         echo "tested_tree_sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
+        echo "pre_clean=${PRE_CLEAN}" >> "$GITHUB_OUTPUT"
         echo "producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
         echo "artifact_name=${ART_NAME}" >> "$GITHUB_OUTPUT"
 
@@ -93,22 +108,134 @@ runs:
         TEST_COMMAND: ${{ inputs.test-command }}
         TESTED_TREE_SHA: ${{ steps.pin.outputs.tested_tree_sha }}
         TESTED_COMMIT_SHA: ${{ steps.pin.outputs.tested_commit_sha }}
+        PRE_CLEAN: ${{ steps.pin.outputs.pre_clean }}
         CONTRACT_PATH: ${{ inputs.contract-path }}
+        DOCKER_IMAGE: ${{ inputs.docker-image }}
         IMAGE_DIGEST: ${{ inputs.image-digest }}
+        RETENTION_DAYS: ${{ inputs.retention-days }}
         RUNTIME_VERSION: ${{ inputs.runtime-version }}
         RETRY_OBSERVABILITY: ${{ inputs.retry-observability }}
         REQUIRE_RUNTIME: ${{ inputs.require-runtime }}
       run: |
         set -euo pipefail
-        mkdir -p artifacts/shared
-        set +e
-        bash -euo pipefail -c "$TEST_COMMAND" 2>&1 | tee artifacts/shared/test.log
-        TEST_EXIT=${PIPESTATUS[0]}
-        set -e
-        export TEST_EXIT
+        STAGE_DIR="${RUNNER_TEMP:-/tmp}/aer-shared-${GROUP_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        rm -rf "$STAGE_DIR"
+        mkdir -p "$STAGE_DIR"
+        LOG_FILE="$STAGE_DIR/test.log"
+
+        USE_DOCKER="false"
+        RESOLVED_IMAGE_REF=""
+        CONTAINER_OS=""
+        CONTAINER_ARCH=""
+        CONTAINER_PY=""
+        WORK_DIR=""
+        CONTAINER_NAME=""
+
+        cleanup() {
+          if [ -n "$CONTAINER_NAME" ]; then
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+          fi
+          if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+            rm -rf "$WORK_DIR" || true
+          fi
+        }
+        trap cleanup EXIT
+
+        if [ -n "$DOCKER_IMAGE" ]; then
+          if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+            echo "::error::docker-image was requested (${DOCKER_IMAGE}), but Docker daemon is unavailable." >&2
+            exit 2
+          fi
+          if ! docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
+            docker pull "$DOCKER_IMAGE" >/dev/null
+          fi
+          RESOLVED_IMAGE_REF="$(python3 - "$DOCKER_IMAGE" <<'PYDIG'
+        import json, re, subprocess, sys
+        image = sys.argv[1].strip()
+        if "@sha256:" in image:
+            digest = image.split("@sha256:", 1)[1].strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or digest == "0" * 64:
+                raise SystemExit(1)
+            print(image)
+            raise SystemExit(0)
+        base = image.rsplit("/", 1)
+        if len(base) == 2:
+            repo = base[0] + "/" + base[1].split(":", 1)[0]
+        else:
+            repo = base[0].split(":", 1)[0]
+        raw = subprocess.check_output(["docker", "image", "inspect", image], text=True)
+        obj = json.loads(raw)[0]
+        for entry in obj.get("RepoDigests") or []:
+            if isinstance(entry, str) and "@sha256:" in entry:
+                er, dg = entry.split("@sha256:", 1)
+                dg = dg.strip().lower()
+                if re.fullmatch(r"[0-9a-f]{64}", dg) and dg != "0" * 64:
+                    if er == repo or er.endswith("/" + repo) or repo.endswith("/" + er):
+                        print(f"{repo}@sha256:{dg}")
+                        raise SystemExit(0)
+        img_id = str(obj.get("Id") or "").strip().lower()
+        if img_id.startswith("sha256:"):
+            dg = img_id[7:]
+            if re.fullmatch(r"[0-9a-f]{64}", dg) and dg != "0" * 64:
+                print(f"{repo}@sha256:{dg}")
+                raise SystemExit(0)
+        raise SystemExit(1)
+        PYDIG
+          )"
+          if [ -z "$RESOLVED_IMAGE_REF" ]; then
+            echo "::error::Could not resolve immutable image digest for ${DOCKER_IMAGE}." >&2
+            exit 2
+          fi
+
+          # Extract pristine workspace from tested commit SHA so no untracked files or .git secrets enter the container.
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/aer-shared-ws-XXXXXX")"
+          git archive --format=tar "$TESTED_COMMIT_SHA" | tar -x -C "$WORK_DIR"
+
+          # Observe actual OS, arch, and Python version inside the pinned container image.
+          PROBE="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
+            "$RESOLVED_IMAGE_REF" python3 -c "import platform; print(platform.system().lower(), platform.machine().lower(), platform.python_version())")"
+          read -r CONTAINER_OS CONTAINER_ARCH CONTAINER_PY <<< "$PROBE"
+
+          # Mirror harness/sandbox/docker.py isolation invariants (network=none, cap-drop ALL, empty allowlisted env).
+          CONTAINER_NAME="aer-shared-${GROUP_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
+          USER_ARG=()
+          if [ "$(uname -s)" = "Linux" ]; then
+            USER_ARG=(--user "$(id -u):$(id -g)")
+          fi
+          USE_DOCKER="true"
+          set +e
+          docker run --rm \
+            --name "$CONTAINER_NAME" \
+            --network none \
+            --security-opt no-new-privileges:true \
+            --pids-limit 128 \
+            --memory 1g \
+            --cpus 2.0 \
+            --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+            "${USER_ARG[@]}" \
+            -v "${WORK_DIR}:/workspace:rw" \
+            -w /workspace \
+            -e HOME=/tmp \
+            -e LANG=C.UTF-8 \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e PYTHONUNBUFFERED=1 \
+            "$RESOLVED_IMAGE_REF" \
+            sh -c "$TEST_COMMAND" 2>&1 | tee "$LOG_FILE"
+          TEST_EXIT=${PIPESTATUS[0]}
+          set -e
+          CONTAINER_NAME=""
+        else
+          set +e
+          bash -euo pipefail -c "$TEST_COMMAND" 2>&1 | tee "$LOG_FILE"
+          TEST_EXIT=${PIPESTATUS[0]}
+          set -e
+        fi
+
+        export TEST_EXIT STAGE_DIR USE_DOCKER RESOLVED_IMAGE_REF CONTAINER_OS CONTAINER_ARCH CONTAINER_PY
 
         python3 - <<'PY'
-        import hashlib, json, os, pathlib, platform, shutil, subprocess, sys
+        import datetime, hashlib, json, os, pathlib, platform, shutil, subprocess, sys
 
         group_id = os.environ["GROUP_ID"]
         tree_sha = os.environ["TESTED_TREE_SHA"]
@@ -118,8 +245,16 @@ runs:
         run_id = os.environ["GITHUB_RUN_ID"]
         attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
         test_exit = int(os.environ["TEST_EXIT"])
+        stage_dir = pathlib.Path(os.environ["STAGE_DIR"])
         contract_path = os.environ.get("CONTRACT_PATH", "").strip()
-        image_digest = os.environ.get("IMAGE_DIGEST", "").strip()
+        image_digest_input = os.environ.get("IMAGE_DIGEST", "").strip()
+        resolved_image_ref = os.environ.get("RESOLVED_IMAGE_REF", "").strip()
+        use_docker = os.environ.get("USE_DOCKER", "false").strip().lower() == "true"
+        container_os = os.environ.get("CONTAINER_OS", "").strip().lower()
+        container_arch = os.environ.get("CONTAINER_ARCH", "").strip().lower()
+        container_py = os.environ.get("CONTAINER_PY", "").strip()
+        pre_clean = os.environ.get("PRE_CLEAN", "false").strip().lower() == "true"
+        retention_days = max(1, min(7, int(os.environ.get("RETENTION_DAYS", "7") or "7")))
         runtime_version = os.environ.get("RUNTIME_VERSION", "").strip()
         retry_obs = os.environ.get("RETRY_OBSERVABILITY", "UNKNOWN").strip().upper()
         if retry_obs not in ("OBSERVED_ZERO", "OBSERVED_NONZERO", "UNKNOWN"):
@@ -128,14 +263,24 @@ runs:
         def sha256_bytes(data: bytes) -> str:
             return "sha256:" + hashlib.sha256(data).hexdigest()
 
-        def sha256_file_or_desc(rel_path: str, fallback_desc: str) -> str:
-            p = pathlib.Path(rel_path) if rel_path else None
-            if p is not None and p.is_file():
-                return sha256_bytes(p.read_bytes())
+        def contract_digest(rel_path: str, ref: str, fallback_desc: str) -> str:
+            if rel_path:
+                git_proc = subprocess.run(
+                    ["git", "show", f"{ref}:{rel_path}"],
+                    capture_output=True,
+                    check=False,
+                )
+                if git_proc.returncode == 0:
+                    # Match core/aer/contract.py universal-newline UTF-8 hashing.
+                    text = git_proc.stdout.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                    return sha256_bytes(text.encode("utf-8"))
+                p = pathlib.Path(rel_path)
+                if p.is_file():
+                    return sha256_bytes(p.read_text(encoding="utf-8").encode("utf-8"))
             return sha256_bytes(fallback_desc.encode("utf-8"))
 
         # Compute real digests from actual inputs (zero-placeholder digests forbidden).
-        contract_sha = sha256_file_or_desc(contract_path, f"no-contract-file:{repo}:{group_id}")
+        contract_sha = contract_digest(contract_path, commit_sha, f"no-contract-file:{repo}:{group_id}")
         oracle_sha = sha256_bytes(cmd.encode("utf-8"))
         proof_plan_sha = sha256_bytes(
             json.dumps(
@@ -145,14 +290,15 @@ runs:
             ).encode("utf-8")
         )
 
-        # Observe actual working tree cleanliness (never assume clean).
+        # Verify working-tree cleanliness before run AND after run (stage_dir lives in RUNNER_TEMP).
         wt_proc = subprocess.run(
             ["git", "status", "--porcelain"],
             capture_output=True,
             text=True,
             check=False,
         )
-        working_tree_clean = (wt_proc.returncode == 0 and wt_proc.stdout.strip() == "")
+        post_clean = (wt_proc.returncode == 0 and wt_proc.stdout.strip() == "")
+        working_tree_clean = pre_clean if use_docker else (pre_clean and post_clean)
 
         # Observe actual validator version from installed Runtime when available.
         aer_cmd = None
@@ -184,7 +330,31 @@ runs:
         if not validator_version:
             validator_version = "unobserved"
 
-        effective_image = image_digest if image_digest else f"host:{platform.system().lower()}-{platform.machine().lower()}:unpinned"
+        if use_docker:
+            effective_os = container_os or platform.system().lower()
+            effective_arch = container_arch or platform.machine().lower()
+            effective_py = container_py or platform.python_version()
+            effective_image = resolved_image_ref
+            hermetic_verified = bool(working_tree_clean and effective_image)
+            hermeticity = {
+                "networkIsolated": bool(use_docker),
+                "isolationMode": "docker_network_none",
+                "inputClosureVerified": hermetic_verified,
+                "secretsExcluded": bool(use_docker),
+                "externalIoObserved": False,
+            }
+        else:
+            effective_os = platform.system().lower()
+            effective_arch = platform.machine().lower()
+            effective_py = platform.python_version()
+            effective_image = image_digest_input if image_digest_input else f"host:{effective_os}-{effective_arch}:unpinned"
+            hermeticity = {
+                "networkIsolated": False,
+                "isolationMode": "host_unsealed",
+                "inputClosureVerified": False,
+                "secretsExcluded": False,
+                "externalIoObserved": False,
+            }
 
         spec = {
             "repo": repo,
@@ -196,19 +366,13 @@ runs:
             "workingDir": ".",
             "testTargets": [],
             "envAllowlist": {},
-            "toolchain": {"python": platform.python_version()},
+            "toolchain": {"python": effective_py},
             "platform": {
-                "os": platform.system().lower(),
-                "arch": platform.machine().lower(),
+                "os": effective_os,
+                "arch": effective_arch,
             },
             "imageDigest": effective_image,
-            "hermeticity": {
-                "networkIsolated": False,
-                "isolationMode": "host_unsealed",
-                "inputClosureVerified": False,
-                "secretsExcluded": False,
-                "externalIoObserved": False,
-            },
+            "hermeticity": hermeticity,
             "contractSha256": contract_sha,
             "oracleSha256": oracle_sha,
             "proofPlanSha256": proof_plan_sha,
@@ -220,8 +384,9 @@ runs:
                 "workingTreeClean": working_tree_clean,
             },
         }
-        with open("artifacts/shared/identity-spec.json", "w", encoding="utf-8") as fh:
-            json.dump(spec, fh, indent=2, sort_keys=True)
+        (stage_dir / "identity-spec.json").write_text(
+            json.dumps(spec, indent=2, sort_keys=True), encoding="utf-8"
+        )
 
         # Runtime is the SOLE authoritative computation identity implementation.
         # No independent fallback hash is computed here.
@@ -230,7 +395,7 @@ runs:
         require_runtime = os.environ.get("REQUIRE_RUNTIME", "true").strip().lower() == "true"
         if aer_cmd is not None:
             proc = subprocess.run(
-                aer_cmd + ["compute-identity", "--spec", "artifacts/shared/identity-spec.json"],
+                aer_cmd + ["compute-identity", "--spec", str(stage_dir / "identity-spec.json")],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -250,8 +415,16 @@ runs:
             raise SystemExit(2)
 
         verdict = "PASS" if test_exit == 0 else "FAIL"
-        log_path = pathlib.Path("artifacts/shared/test.log")
+        log_path = stage_dir / "test.log"
         log_digest = sha256_bytes(log_path.read_bytes()) if log_path.is_file() else ""
+        completed_dt = datetime.datetime.now(datetime.timezone.utc)
+        expires_dt = completed_dt + datetime.timedelta(days=retention_days)
+        reuse_eligible = (
+            verdict == "PASS"
+            and identity_status == "AUTHORITATIVE"
+            and working_tree_clean
+            and retry_obs != "OBSERVED_NONZERO"
+        )
 
         ledger_entry = {
             "groupId": group_id,
@@ -261,7 +434,7 @@ runs:
             "identitySha256": ident,
             "identityStatus": identity_status,
             "identitySpec": spec,
-            "reuseEligible": (verdict == "PASS" and identity_status == "AUTHORITATIVE"),
+            "reuseEligible": reuse_eligible,
             "testedTreeSha": tree_sha,
             "testedCommitSha": commit_sha,
             "runId": run_id,
@@ -270,15 +443,29 @@ runs:
             "consumerAttempt": attempt,
             "flakyObserved": False,
             "retryObservability": retry_obs,
+            "completedAt": completed_dt.isoformat().replace("+00:00", "Z"),
+            "expiresAt": expires_dt.isoformat().replace("+00:00", "Z"),
             "logDigest": log_digest,
         }
-        with open("artifacts/shared/shared-result.json", "w", encoding="utf-8") as fh:
-            json.dump(ledger_entry, fh, indent=2, sort_keys=True)
+        (stage_dir / "shared-result.json").write_text(
+            json.dumps(ledger_entry, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        # Copy staged evidence into artifacts/shared only after cleanliness checks finish.
+        out_dir = pathlib.Path("artifacts/shared")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("identity-spec.json", "shared-result.json", "test.log"):
+            src = stage_dir / fname
+            if src.is_file():
+                shutil.copy2(src, out_dir / fname)
+
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
             fh.write(f"identity_sha256={ident}\n")
             fh.write(f"identity_status={identity_status}\n")
+            fh.write(f"image_digest={(resolved_image_ref if use_docker else '')}\n")
         print(
             f"AER_SHARED_EXECUTED_ONCE group={group_id} verdict={verdict} "
+            f"mode={'docker_network_none' if use_docker else 'host_unsealed'} "
+            f"clean={working_tree_clean} reuse_eligible={reuse_eligible} "
             f"identity_status={identity_status} identity={(ident[:16] if ident else 'unavailable')} "
             f"tree={tree_sha[:12]}"
         )
