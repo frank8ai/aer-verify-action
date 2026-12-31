@@ -43,7 +43,7 @@ jobs:
       artifact_name: ${{ steps.shared.outputs.artifact-name }}
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0, persist-credentials: false }
+        with: { ref: '${{ github.event.pull_request.head.sha || github.sha }}', fetch-depth: 0, persist-credentials: false }
       - id: shared
         uses: frank8ai/aer-verify-action/shared-run@v0.2.6
         with:
@@ -71,7 +71,7 @@ jobs:
       producer_attempt: ${{ steps.attempt.outputs.producer_attempt }}
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0, persist-credentials: false }
+        with: { ref: '${{ github.event.pull_request.head.sha || github.sha }}', fetch-depth: 0, persist-credentials: false }
       - id: attempt
         shell: bash
         run: echo "producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
