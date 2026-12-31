@@ -70,6 +70,9 @@ outputs:
   fallback-reason:
     description: 'Real fallback reason(s) emitted by Runtime obligationReconciliation ledger'
     value: ${{ steps.run-aer.outputs.fallback-reason }}
+  aer-duration-seconds:
+    description: 'Real total acceptance execution duration in seconds emitted by Runtime executionMetrics'
+    value: ${{ steps.run-aer.outputs.aer-duration-seconds }}
 
 runs:
   using: 'composite'
@@ -307,6 +310,11 @@ runs:
                 lines.append(f"fallback-count={len(fallbacks)}\n")
                 if fallbacks:
                     lines.append(f"fallback-reason={','.join(sorted(set(fallbacks)))}\n")
+            total_ms = metrics.get("totalDurationMs")
+            if total_ms is None:
+                total_ms = metrics.get("verificationLatencyMs")
+            if isinstance(total_ms, (int, float)) and total_ms >= 0:
+                lines.append(f"aer-duration-seconds={round(float(total_ms) / 1000.0, 3)}\n")
             if lines:
                 with open(sys.argv[2], "a", encoding="utf-8") as fh:
                     fh.writelines(lines)

@@ -1,6 +1,6 @@
 name: L1 E2E Docker Shared-Evidence Proof
 
-# Live Linux x86_64 + Docker (--network none) + published aer v0.2.4 binary proof
+# Live Linux x86_64 + Docker (--network none) + published aer v0.2.5 binary proof
 # exercising the exact CLOSE-02 single-DAG handoff from shared-run -> artifact ->
 # aer accept --shared-evidence -> gate across real GitHub Actions jobs.
 
@@ -41,9 +41,9 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: python3 -m pip install -q pyyaml
-      - name: Install approved AER v0.2.4 runtime
+      - name: Install approved AER v0.2.5 runtime
         env:
-          AER_RUNTIME_VERSION: v0.2.4
+          AER_RUNTIME_VERSION: v0.2.5
           AER_RELEASE_REPO: frank8ai/aer-verify-action
         run: bash scripts/install_runtime.sh
       - id: e2e
@@ -152,7 +152,7 @@ jobs:
           export DOCKER_IMAGE="python:3.12-slim"
           export IMAGE_DIGEST=""
           export RETENTION_DAYS="7"
-          export RUNTIME_VERSION="v0.2.4"
+          export RUNTIME_VERSION="v0.2.5"
           export RETRY_OBSERVABILITY="UNKNOWN"
           export REQUIRE_RUNTIME="true"
           PIN_OUT="$RUNNER_TEMP/pin.out"
@@ -178,6 +178,7 @@ jobs:
           assert ev["identitySpec"]["hermeticity"]["secretsExcluded"] is True, ev
           assert "@sha256:" in ev["identitySpec"]["imageDigest"], ev
           assert ev.get("completedAt") and ev.get("expiresAt"), ev
+          assert isinstance(ev.get("durationSeconds"), (int, float)) and ev["durationSeconds"] >= 0, ev
           print("SHARED_RUN_DOCKER_ASSERTIONS_PASS")
           ' "$FIXTURE/artifacts/shared/shared-result.json"
 
@@ -214,6 +215,7 @@ jobs:
       executed_count: ${{ steps.consume.outputs.executed-count }}
       fallback_count: ${{ steps.consume.outputs.fallback-count }}
       fallback_reason: ${{ steps.consume.outputs.fallback-reason }}
+      aer_duration_seconds: ${{ steps.consume.outputs.aer-duration-seconds }}
       producer_attempt: ${{ steps.consume.outputs.producer_attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -221,9 +223,9 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: python3 -m pip install -q pyyaml
-      - name: Install approved AER v0.2.4 runtime
+      - name: Install approved AER v0.2.5 runtime
         env:
-          AER_RUNTIME_VERSION: v0.2.4
+          AER_RUNTIME_VERSION: v0.2.5
           AER_RELEASE_REPO: frank8ai/aer-verify-action
         run: bash scripts/install_runtime.sh
       - id: download-shared
@@ -263,7 +265,7 @@ jobs:
           command -v docker || true
           docker version || true
           time docker info --format '{{.ServerVersion}}' || true
-          export INPUT_VERSION="v0.2.4"
+          export INPUT_VERSION="v0.2.5"
           export INPUT_CONTRACT_PATH=".aer/acceptance/default.yml"
           export INPUT_DOCKER_IMAGE="$SHARED_IMAGE_DIGEST"
           export INPUT_EVIDENCE_PATH="artifacts/aer/acceptance-evidence.json"
@@ -303,7 +305,7 @@ jobs:
           print("LIVE_CROSS_JOB_L1_HIT_AND_INDEPENDENT_OBLIGATIONS_VERIFIED")
           ' "$FIXTURE/artifacts/aer/acceptance-evidence.json" "$SHARED_IDENTITY"
 
-          # Verify negative scenarios against the real v0.2.4 binary + real Docker daemon!
+          # Verify negative scenarios against the real v0.2.5 binary + real Docker daemon!
           # Force-full override: must execute both candidate gates independently (reused=0, executed=2)
           INPUT_FORCE_FULL="true" GITHUB_OUTPUT="$RUNNER_TEMP/ff.out" bash "$RUNNER_TEMP/run_aer.sh"
           python3 -c '
@@ -382,3 +384,4 @@ jobs:
           aer-executed-count: ${{ needs.aer-differential.outputs.executed_count }}
           aer-fallback-count: ${{ needs.aer-differential.outputs.fallback_count }}
           aer-fallback-reason: ${{ needs.aer-differential.outputs.fallback_reason }}
+          aer-duration-seconds: ${{ needs.aer-differential.outputs.aer_duration_seconds }}

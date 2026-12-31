@@ -1,7 +1,7 @@
 {
   "schemaVersion": "aer-version-compatibility/v1",
-  "actionVersion": "v0.2.5",
-  "templateVersion": "v0.2.5",
+  "actionVersion": "v0.2.6",
+  "templateVersion": "v0.2.6",
   "defaultRuntimeVersion": "v0.2.5",
   "supportedRuntimeVersions": [
     "v0.2.4",

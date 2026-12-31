@@ -213,9 +213,15 @@ class F03AutoMergeGateTests(unittest.TestCase):
         self.assertNotIn('"legitimateReuses": 1 if require_aer else 0', gate_text)
         self.assertIn("runtime-acceptance-evidence", gate_text)
         self.assertIn("runtime-reconcile-obligations", gate_text)
+        self.assertIn("testDurationSeconds", gate_text)
+        self.assertIn("runnerComputeSeconds", gate_text)
+        self.assertIn("fullPrVerificationSeconds", gate_text)
         action_text = (root / "action.yml").read_text(encoding="utf-8")
         self.assertIn("reusedCandidateGateCount", action_text)
         self.assertIn("executedCandidateGateCount", action_text)
+        self.assertIn("aer-duration-seconds", action_text)
+        shared_text = (root / "shared-run" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn('"durationSeconds": duration_seconds', shared_text)
 
 
 if __name__ == "__main__":

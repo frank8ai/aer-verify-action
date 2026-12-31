@@ -63,6 +63,10 @@ inputs:
     description: 'Optional real fallback reason(s) from Runtime obligationReconciliation ledger'
     required: false
     default: ''
+  aer-duration-seconds:
+    description: 'Optional real AER acceptance duration in seconds from Runtime executionMetrics'
+    required: false
+    default: ''
   runtime-version:
     description: 'Exact AER runtime release tag used when auto-installing compiled binary'
     required: false
@@ -131,6 +135,7 @@ runs:
         AER_EXECUTED_COUNT: ${{ inputs.aer-executed-count }}
         AER_FALLBACK_COUNT: ${{ inputs.aer-fallback-count }}
         AER_FALLBACK_REASON: ${{ inputs.aer-fallback-reason }}
+        AER_DURATION_SECONDS: ${{ inputs.aer-duration-seconds }}
         RUNTIME_VERSION: ${{ inputs.runtime-version }}
         ACTION_ROOT: ${{ github.action_path }}/..
         EVENT_NAME: ${{ github.event_name }}
@@ -163,7 +168,11 @@ runs:
         if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
           LIVE_PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
         fi
-        export LIVE_PR_JSON
+        LIVE_JOBS_JSON=""
+        if [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ] && command -v gh >/dev/null 2>&1; then
+          LIVE_JOBS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=50" 2>/dev/null || true)"
+        fi
+        export LIVE_PR_JSON LIVE_JOBS_JSON
 
         python3 - <<'PY'
         import datetime, json, os, re, shutil, subprocess, sys
@@ -354,6 +363,7 @@ runs:
         aer_executed_raw = os.environ.get("AER_EXECUTED_COUNT", "").strip()
         aer_fallback_raw = os.environ.get("AER_FALLBACK_COUNT", "").strip()
         aer_fallback_reason = os.environ.get("AER_FALLBACK_REASON", "").strip()
+        aer_duration_raw = os.environ.get("AER_DURATION_SECONDS", "").strip()
 
         shared_execs = int(ev.get("executionCount") or 1)
         if require_aer and aer_reused_raw.isdigit():
@@ -375,6 +385,48 @@ runs:
             fallback_reason = ",".join(sorted(set(recon_fallbacks))) or None
             metrics_source = "runtime-reconcile-obligations"
 
+        shared_dur = ev.get("durationSeconds")
+        shared_dur_val = round(float(shared_dur), 3) if isinstance(shared_dur, (int, float)) else None
+        aer_dur_val = None
+        if aer_duration_raw:
+            try:
+                aer_dur_val = round(float(aer_duration_raw), 3)
+            except ValueError:
+                aer_dur_val = None
+        if shared_dur_val is not None and aer_dur_val is not None:
+            test_duration_seconds = round(shared_dur_val + aer_dur_val, 3)
+        elif shared_dur_val is not None:
+            test_duration_seconds = shared_dur_val
+        else:
+            test_duration_seconds = aer_dur_val
+
+        runner_compute_seconds = None
+        full_pr_verification_seconds = None
+        live_jobs_raw = os.environ.get("LIVE_JOBS_JSON", "").strip()
+        if live_jobs_raw:
+            try:
+                jobs_doc = json.loads(live_jobs_raw)
+                jobs_list = jobs_doc.get("jobs") or []
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                total_job_sec = 0.0
+                earliest_start = None
+                for j in jobs_list:
+                    st_raw = j.get("started_at")
+                    if not st_raw:
+                        continue
+                    st_dt = datetime.datetime.fromisoformat(str(st_raw).replace("Z", "+00:00"))
+                    if earliest_start is None or st_dt < earliest_start:
+                        earliest_start = st_dt
+                    co_raw = j.get("completed_at")
+                    co_dt = datetime.datetime.fromisoformat(str(co_raw).replace("Z", "+00:00")) if co_raw else now_utc
+                    if co_dt >= st_dt:
+                        total_job_sec += (co_dt - st_dt).total_seconds()
+                if earliest_start is not None:
+                    runner_compute_seconds = round(total_job_sec, 3)
+                    full_pr_verification_seconds = round(max(0.0, (now_utc - earliest_start).total_seconds()), 3)
+            except Exception:
+                pass
+
         cost_doc = {
             "schemaVersion": "aer-compute-cost/v1",
             "gateName": gate_name,
@@ -384,7 +436,12 @@ runs:
             "legitimateReuses": legitimate_reuses,
             "fallbackCount": fallback_count,
             "fallbackReason": fallback_reason,
-            "durationSeconds": ev.get("durationSeconds"),
+            "durationSeconds": shared_dur_val,
+            "sharedTestDurationSeconds": shared_dur_val,
+            "aerDurationSeconds": aer_dur_val,
+            "testDurationSeconds": test_duration_seconds,
+            "runnerComputeSeconds": runner_compute_seconds,
+            "fullPrVerificationSeconds": full_pr_verification_seconds,
             "identitySha256": ev_identity,
             "runId": run_id,
         }
@@ -394,11 +451,20 @@ runs:
         if summary_path:
             with open(summary_path, "a", encoding="utf-8") as fh:
                 fh.write(f"\n### {gate_name} — Compute Cost & Deduplication Summary\n")
-                fh.write("| Group | Actual Runs | Legitimate Reuses | Fallbacks | Source | Identity |\n")
-                fh.write("|---|---:|---:|---:|---|---|\n")
-                fh.write(f"| `{cost_doc['groupId']}` | {cost_doc['actualExecutions']} | {cost_doc['legitimateReuses']} | {cost_doc['fallbackCount']} | `{metrics_source}` | `{ev_identity[:16]}` |\n")
+                fh.write("| Group | Actual Runs | Legitimate Reuses | Fallbacks | Test (s) | Runner (s) | PR Wall (s) | Source | Identity |\n")
+                fh.write("|---|---:|---:|---:|---:|---:|---:|---|---|\n")
+                fh.write(
+                    f"| `{cost_doc['groupId']}` | {cost_doc['actualExecutions']} | {cost_doc['legitimateReuses']} "
+                    f"| {cost_doc['fallbackCount']} | {cost_doc['testDurationSeconds']} | {cost_doc['runnerComputeSeconds']} "
+                    f"| {cost_doc['fullPrVerificationSeconds']} | `{metrics_source}` | `{ev_identity[:16]}` |\n"
+                )
 
-        print(f"{gate_name} RECONCILED_BY_RUNTIME group={ev['groupId']} exec_count={ev['executionCount']} identity={ev_identity[:16]}")
+        print(
+            f"{gate_name} RECONCILED_BY_RUNTIME group={ev['groupId']} exec_count={actual_execs} "
+            f"reused={legitimate_reuses} fallbacks={fallback_count} "
+            f"test_s={test_duration_seconds} runner_s={runner_compute_seconds} pr_wall_s={full_pr_verification_seconds} "
+            f"identity={ev_identity[:16]}"
+        )
         PY
 
     - name: Evaluate default trusted auto-merge policy

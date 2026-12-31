@@ -65,6 +65,9 @@ outputs:
   artifact-name:
     description: 'Attempt-scoped L1 shared artifact name'
     value: ${{ steps.pin.outputs.artifact_name }}
+  test-duration-seconds:
+    description: 'Observed wall-clock test execution duration in seconds'
+    value: ${{ steps.run_shared.outputs.test_duration_seconds }}
 
 runs:
   using: 'composite'
@@ -203,6 +206,7 @@ runs:
             USER_ARG=(--user "$(id -u):$(id -g)")
           fi
           USE_DOCKER="true"
+          TEST_STARTED_EPOCH="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
           set +e
           docker run --rm \
             --name "$CONTAINER_NAME" \
@@ -224,15 +228,18 @@ runs:
             sh -c "$TEST_COMMAND" 2>&1 | tee "$LOG_FILE"
           TEST_EXIT=${PIPESTATUS[0]}
           set -e
+          TEST_ENDED_EPOCH="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
           CONTAINER_NAME=""
         else
+          TEST_STARTED_EPOCH="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
           set +e
           bash -euo pipefail -c "$TEST_COMMAND" 2>&1 | tee "$LOG_FILE"
           TEST_EXIT=${PIPESTATUS[0]}
           set -e
+          TEST_ENDED_EPOCH="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
         fi
 
-        export TEST_EXIT STAGE_DIR USE_DOCKER RESOLVED_IMAGE_REF CONTAINER_OS CONTAINER_ARCH CONTAINER_PY
+        export TEST_EXIT STAGE_DIR USE_DOCKER RESOLVED_IMAGE_REF CONTAINER_OS CONTAINER_ARCH CONTAINER_PY TEST_STARTED_EPOCH TEST_ENDED_EPOCH
 
         python3 - <<'PY'
         import datetime, hashlib, json, os, pathlib, platform, shutil, subprocess, sys
@@ -419,6 +426,12 @@ runs:
         log_digest = sha256_bytes(log_path.read_bytes()) if log_path.is_file() else ""
         completed_dt = datetime.datetime.now(datetime.timezone.utc)
         expires_dt = completed_dt + datetime.timedelta(days=retention_days)
+        try:
+            _t0 = float(os.environ.get("TEST_STARTED_EPOCH", "0") or "0")
+            _t1 = float(os.environ.get("TEST_ENDED_EPOCH", "0") or "0")
+            duration_seconds = round(max(0.0, _t1 - _t0), 3) if (_t0 > 0 and _t1 >= _t0) else None
+        except ValueError:
+            duration_seconds = None
         reuse_eligible = (
             verdict == "PASS"
             and identity_status == "AUTHORITATIVE"
@@ -443,6 +456,7 @@ runs:
             "consumerAttempt": attempt,
             "flakyObserved": False,
             "retryObservability": retry_obs,
+            "durationSeconds": duration_seconds,
             "completedAt": completed_dt.isoformat().replace("+00:00", "Z"),
             "expiresAt": expires_dt.isoformat().replace("+00:00", "Z"),
             "logDigest": log_digest,
@@ -462,6 +476,7 @@ runs:
             fh.write(f"identity_sha256={ident}\n")
             fh.write(f"identity_status={identity_status}\n")
             fh.write(f"image_digest={(resolved_image_ref if use_docker else '')}\n")
+            fh.write(f"test_duration_seconds={(duration_seconds if duration_seconds is not None else '')}\n")
         print(
             f"AER_SHARED_EXECUTED_ONCE group={group_id} verdict={verdict} "
             f"mode={'docker_network_none' if use_docker else 'host_unsealed'} "
