@@ -1,9 +1,10 @@
 name: AER Unified Verify
 
-# Zero-Friction Single-DAG Template (Copy once, never maintain custom dedup scripts)
+# Zero-Friction Single-DAG Template (L1 + L2 + L3 enabled by default, opt-out via vars/labels)
 # Edit ONLY `test-command` (and optional `docker-image`).
 # RELEASE PIN NOTE: Action/template pinned to `v0.2.6`, runtime binary pinned to verified `v0.2.5`
-# (carries CLOSE-01/02/04 runtime + action L1 shared-evidence wiring, real compute-cost timing metrics,
+# (carries CLOSE-01/02/04 runtime + action L1 shared-evidence wiring, default-on L2 same-tree reuse,
+# default-on L3 cross-commit incremental planning, real compute-cost timing metrics,
 # and default trusted auto-merge). Do NOT switch back to mutable branch refs or legacy releases.
 
 concurrency:
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       force_full_ci:
-        description: 'Force full independent verification (disable L1 shared-evidence reuse)'
+        description: 'Force full independent verification (disable L1/L2/L3 reuse)'
         required: false
         type: boolean
         default: false
@@ -35,6 +36,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
+      skip_verify: ${{ steps.scope.outputs.skip_verify }}
+      skip_reason: ${{ steps.scope.outputs.skip_reason }}
+      l3_mode: ${{ steps.l3_plan.outputs.mode || 'off' }}
+      l3_execute_count: ${{ steps.l3_plan.outputs.planned-execute-count || '' }}
       tested_tree_sha: ${{ steps.shared.outputs.tested-tree-sha }}
       identity_sha256: ${{ steps.shared.outputs.identity-sha256 }}
       identity_status: ${{ steps.shared.outputs.identity-status }}
@@ -44,20 +49,170 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { ref: '${{ github.event.pull_request.head.sha || github.sha }}', fetch-depth: 0, persist-credentials: false }
+
+      - id: scope
+        name: Evaluate L2 same-tree reuse & docs-only skip (default-on)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_DISABLE_REUSE: ${{ vars.CI_DISABLE_REUSE }}
+          AER_L2_TRUSTED_REUSE_ENABLED: ${{ vars.AER_L2_TRUSTED_REUSE_ENABLED }}
+          FORCE_FULL: ${{ (inputs.force_full_ci == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'true' || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$FORCE_FULL" = "true" ] || [ "$CI_DISABLE_REUSE" = "true" ]; then
+            echo "skip_verify=false" >> "$GITHUB_OUTPUT"
+            echo "skip_reason=force_full" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+            CHANGED=$(git diff --name-only --no-renames "${PR_BASE}...HEAD" || true)
+            if [ -n "$CHANGED" ]; then
+              NON_DOCS=$(printf '%s\n' "$CHANGED" | grep -Ev '^([^/]+\.md|docs/.*|\.aer/reports/.*|\.gitignore)$' || true)
+              if [ -z "$NON_DOCS" ]; then
+                echo "skip_verify=true" >> "$GITHUB_OUTPUT"
+                echo "skip_reason=docs_only_pr" >> "$GITHUB_OUTPUT"
+                echo "### AER Unified Verify: SKIPPED (Docs/Report-only PR)" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+          fi
+
+          # L2 cross-run same-tree reuse: enabled by default unless explicitly opted out
+          if [ "$EVENT_NAME" = "push" ] && [ "$AER_L2_TRUSTED_REUSE_ENABLED" != "false" ]; then
+            python3 - <<'PY'
+          import datetime, json, os, re, subprocess, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          token = os.environ["GH_TOKEN"]
+          before = os.environ.get("PUSH_BEFORE", "")
+          sha = os.environ["PUSH_SHA"]
+          out_path = os.environ["GITHUB_OUTPUT"]
+          summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+
+          def fail_closed(reason: str) -> None:
+              print(f"[L2] same-tree reuse not applicable ({reason}); running full verification.")
+              raise SystemExit(0)
+
+          if not (re.fullmatch(r"[0-9a-f]{40}", before) and set(before) != {"0"}):
+              fail_closed("missing valid push.before SHA")
+
+          diff_files = subprocess.check_output(
+              ["git", "diff", "--name-only", "--no-renames", f"{before}..{sha}"], text=True
+          ).splitlines()
+          if any(f.startswith(".aer/") or f.startswith(".github/workflows/") for f in diff_files):
+              fail_closed("push modified .aer/ or .github/workflows/")
+
+          head_tree = subprocess.check_output(["git", "rev-parse", f"{sha}^{{tree}}"], text=True).strip()
+
+          def gh_get(path: str):
+              req = urllib.request.Request(
+                  f"{api}{path}",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          try:
+              pulls = gh_get(f"/repos/{repo}/commits/{sha}/pulls")
+          except Exception as exc:
+              fail_closed(f"metadata query failed: {exc}")
+
+          now = datetime.datetime.now(datetime.timezone.utc)
+          for pr in pulls:
+              if not pr.get("merged_at"):
+                  continue
+              pr_head_sha = (pr.get("head") or {}).get("sha")
+              if not pr_head_sha:
+                  continue
+              try:
+                  pr_commit = gh_get(f"/repos/{repo}/commits/{pr_head_sha}")
+                  pr_tree = ((pr_commit.get("commit") or {}).get("tree") or {}).get("sha")
+                  if pr_tree != head_tree:
+                      continue
+                  runs = gh_get(
+                      f"/repos/{repo}/commits/{pr_head_sha}/check-runs?check_name=AER%20Verify&per_page=100"
+                  ).get("check_runs", [])
+              except Exception:
+                  continue
+              for cr in runs:
+                  if cr.get("status") != "completed" or cr.get("conclusion") != "success":
+                      continue
+                  if (cr.get("app") or {}).get("slug") != "github-actions":
+                      continue
+                  completed_at = cr.get("completed_at")
+                  if not completed_at:
+                      continue
+                  dt_end = datetime.datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
+                  if (now - dt_end).total_seconds() > 86400:
+                      continue
+                  with open(out_path, "a", encoding="utf-8") as fh:
+                      fh.write("skip_verify=true\n")
+                      fh.write(f"skip_reason=l2_reused_pr_{pr['number']}\n")
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"### AER Unified Verify: L2 REUSED FROM PR #{pr['number']} (Tree `{head_tree[:12]}`)\n")
+                  raise SystemExit(0)
+          fail_closed("no matching 24h green AER Verify check run on same tree")
+          PY
+          fi
+
+          if ! grep -q '^skip_verify=' "$GITHUB_OUTPUT" 2>/dev/null; then
+            echo "skip_verify=false" >> "$GITHUB_OUTPUT"
+            echo "skip_reason=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: l3_manifest
+        name: Detect L3 verification manifest
+        if: steps.scope.outputs.skip_verify != 'true'
+        shell: bash
+        run: |
+          if [ -f config/verification-manifest.json ]; then
+            echo "path=config/verification-manifest.json" >> "$GITHUB_OUTPUT"
+          elif [ -f .aer/verification-manifest.json ]; then
+            echo "path=.aer/verification-manifest.json" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: l3_plan
+        name: Plan L3 Incremental Verification (default-on)
+        if: steps.scope.outputs.skip_verify != 'true' && steps.l3_manifest.outputs.path != '' && vars.AER_L3_INCREMENTAL_ENABLED != 'false' && vars.CI_DISABLE_REUSE != 'true'
+        continue-on-error: true
+        uses: frank8ai/aer-verify-action/plan-incremental@v0.2.6
+        with:
+          manifest-path: ${{ steps.l3_manifest.outputs.path }}
+          mode: ${{ vars.AER_L3_INCREMENTAL_MODE || 'enforce' }}
+          l2-trust-posture: ${{ vars.AER_L2_TRUSTED_REUSE_ENABLED == 'false' && 'HOLD' || 'TRUSTED_PRODUCER_VERIFIED' }}
+          base-sha: ${{ github.event.pull_request.base.sha || '' }}
+          head-sha: ${{ github.event.pull_request.head.sha || github.sha }}
+          force-full: ${{ (inputs.force_full_ci == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'true' || 'false' }}
+          runtime-version: 'v0.2.5'
+
       - id: shared
+        if: steps.scope.outputs.skip_verify != 'true'
         uses: frank8ai/aer-verify-action/shared-run@v0.2.6
         with:
           group-id: unit
           test-command: "python3 -m pytest -q"
           contract-path: '.aer/acceptance/default.yml'
-          docker-image: 'python:3.12-slim'
+          docker-image: "python:3.12-slim"
           runtime-version: 'v0.2.5'
           retention-days: 7
 
   aer-differential:
     name: AER Independent Differential Acceptance
     needs: [shared-tests]
-    if: (success() || failure()) && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: (success() || failure()) && needs.shared-tests.outputs.skip_verify != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -76,7 +231,7 @@ jobs:
         shell: bash
         run: echo "producer_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - id: download-shared
-        if: needs.shared-tests.result == 'success' && inputs.force_full_ci != true && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))
+        if: needs.shared-tests.result == 'success' && inputs.force_full_ci != true && vars.CI_DISABLE_REUSE != 'true' && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -89,10 +244,10 @@ jobs:
           version: 'v0.2.5'
           docker-image: ${{ needs.shared-tests.outputs.image_digest || 'python:3.12-slim' }}
           contract-path: '.aer/acceptance/default.yml'
-          shared-evidence-path: ${{ (needs.shared-tests.result == 'success' && inputs.force_full_ci != true && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'artifacts/shared/shared-result.json' || '' }}
+          shared-evidence-path: ${{ (needs.shared-tests.result == 'success' && inputs.force_full_ci != true && vars.CI_DISABLE_REUSE != 'true' && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'artifacts/shared/shared-result.json' || '' }}
           run-id: '${{ github.run_id }}'
           consumer-attempt: '${{ github.run_attempt }}'
-          force-full: ${{ (inputs.force_full_ci == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'true' || 'false' }}
+          force-full: ${{ (inputs.force_full_ci == true || vars.CI_DISABLE_REUSE == 'true' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'true' || 'false' }}
 
   ci-gate:
     name: CI
@@ -101,7 +256,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: frank8ai/aer-verify-action/gate@v0.2.6
+      - name: Record verified L2/docs skip
+        if: needs.shared-tests.outputs.skip_verify == 'true' && needs.shared-tests.result == 'success'
+        shell: bash
+        run: echo "CI gate satisfied via verified skip (${{ needs.shared-tests.outputs.skip_reason }})."
+      - if: needs.shared-tests.outputs.skip_verify != 'true' || needs.shared-tests.result != 'success'
+        uses: frank8ai/aer-verify-action/gate@v0.2.6
         with:
           gate-name: CI
           shared-result: ${{ needs.shared-tests.result }}
@@ -120,7 +280,12 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: frank8ai/aer-verify-action/gate@v0.2.6
+      - name: Record verified L2/docs skip
+        if: needs.shared-tests.outputs.skip_verify == 'true' && needs.shared-tests.result == 'success'
+        shell: bash
+        run: echo "AER Verify gate satisfied via verified skip (${{ needs.shared-tests.outputs.skip_reason }})."
+      - if: needs.shared-tests.outputs.skip_verify != 'true' || needs.shared-tests.result != 'success'
+        uses: frank8ai/aer-verify-action/gate@v0.2.6
         with:
           gate-name: AER Verify
           shared-result: ${{ needs.shared-tests.result }}

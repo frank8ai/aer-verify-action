@@ -108,17 +108,24 @@ class SingleDagTemplateTests(unittest.TestCase):
         self.assertIn("Authoritative aer runtime", shared_action)
         self.assertIn("refusing to emit empty identity", shared_action)
 
-    def test_plan_incremental_action_uses_authoritative_runtime_and_shadow_hold_defaults(self) -> None:
+    def test_plan_incremental_action_uses_authoritative_runtime_and_default_on_l2_l3(self) -> None:
         plan_action_path = REPO_ROOT / "plan-incremental" / "action.yml"
         self.assertTrue(plan_action_path.is_file())
         raw = plan_action_path.read_text(encoding="utf-8")
         doc = yaml.safe_load(raw)
         self.assertIsInstance(doc, dict)
-        self.assertEqual(doc["inputs"]["mode"]["default"], "shadow")
-        self.assertEqual(doc["inputs"]["l2-trust-posture"]["default"], "HOLD")
+        self.assertEqual(doc["inputs"]["mode"]["default"], "enforce")
+        self.assertEqual(doc["inputs"]["l2-trust-posture"]["default"], "TRUSTED_PRODUCER_VERIFIED")
         self.assertIn("plan-incremental", raw)
         self.assertIn("no fallback hash allowed", raw)
         self.assertNotIn('b"aer-comp-id/v1\\x00"', raw)
+
+    def test_unified_template_enables_l1_l2_l3_by_default(self) -> None:
+        self.assertIn("AER_L2_TRUSTED_REUSE_ENABLED", self.raw)
+        self.assertIn("!= \"false\"", self.raw)
+        self.assertIn("plan-incremental@v0.2.6", self.raw)
+        self.assertIn("AER_L3_INCREMENTAL_ENABLED", self.raw)
+        self.assertIn("l2_reused_pr_", self.raw)
 
     def test_close02_template_wires_shared_evidence_into_aer_differential(self) -> None:
         jobs = self.doc["jobs"]
@@ -139,7 +146,8 @@ class SingleDagTemplateTests(unittest.TestCase):
         self.assertIn("force-full-ci", str(aer_with["force-full"]))
         self.assertIn("needs.shared-tests.outputs.image_digest", str(aer_with["docker-image"]))
         self.assertIn("image_digest", jobs["shared-tests"]["outputs"])
-        self.assertIn("aer-identity", jobs["aer-verify-gate"]["steps"][0]["with"])
+        gate_step = next(s for s in jobs["aer-verify-gate"]["steps"] if str(s.get("uses", "")).startswith("frank8ai/aer-verify-action/gate@"))
+        self.assertIn("aer-identity", gate_step["with"])
         self.assertIn("force_full_ci", self.doc[True]["workflow_dispatch"]["inputs"] if True in self.doc else self.doc["on"]["workflow_dispatch"]["inputs"])
 
     def test_close02_shared_run_cleanliness_and_docker_isolation_contract(self) -> None:
