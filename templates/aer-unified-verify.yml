@@ -188,7 +188,7 @@ jobs:
         name: Plan L3 Incremental Verification (default-on)
         if: steps.scope.outputs.skip_verify != 'true' && steps.l3_manifest.outputs.path != '' && vars.AER_L3_INCREMENTAL_ENABLED != 'false' && vars.CI_DISABLE_REUSE != 'true'
         continue-on-error: true
-        uses: frank8ai/aer-verify-action/plan-incremental@v0.2.6
+        uses: frank8ai/aer-verify-action/plan-incremental@v0.2.8
         with:
           manifest-path: ${{ steps.l3_manifest.outputs.path }}
           mode: ${{ vars.AER_L3_INCREMENTAL_MODE || 'enforce' }}
@@ -196,17 +196,17 @@ jobs:
           base-sha: ${{ github.event.pull_request.base.sha || '' }}
           head-sha: ${{ github.event.pull_request.head.sha || github.sha }}
           force-full: ${{ (inputs.force_full_ci == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'true' || 'false' }}
-          runtime-version: 'v0.2.5'
+          runtime-version: 'v0.2.6'
 
       - id: shared
         if: steps.scope.outputs.skip_verify != 'true'
-        uses: frank8ai/aer-verify-action/shared-run@v0.2.6
+        uses: frank8ai/aer-verify-action/shared-run@v0.2.8
         with:
           group-id: unit
           test-command: "python3 -m pytest -q"
           contract-path: '.aer/acceptance/default.yml'
           docker-image: "python:3.12-slim"
-          runtime-version: 'v0.2.5'
+          runtime-version: 'v0.2.6'
           retention-days: 7
 
   aer-differential:
@@ -238,10 +238,10 @@ jobs:
           name: ${{ needs.shared-tests.outputs.artifact_name }}
           path: artifacts/shared
       - id: aer
-        uses: frank8ai/aer-verify-action@v0.2.6
+        uses: frank8ai/aer-verify-action@v0.2.8
         env: { GIT_NO_REPLACE_OBJECTS: '1', GH_TOKEN: '${{ github.token }}', GITHUB_TOKEN: '${{ github.token }}' }
         with:
-          version: 'v0.2.5'
+          version: 'v0.2.6'
           docker-image: ${{ needs.shared-tests.outputs.image_digest || 'python:3.12-slim' }}
           contract-path: '.aer/acceptance/default.yml'
           shared-evidence-path: ${{ (needs.shared-tests.result == 'success' && inputs.force_full_ci != true && vars.CI_DISABLE_REUSE != 'true' && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'artifacts/shared/shared-result.json' || '' }}
@@ -261,7 +261,7 @@ jobs:
         shell: bash
         run: echo "CI gate satisfied via verified skip (${{ needs.shared-tests.outputs.skip_reason }})."
       - if: needs.shared-tests.outputs.skip_verify != 'true' || needs.shared-tests.result != 'success'
-        uses: frank8ai/aer-verify-action/gate@v0.2.6
+        uses: frank8ai/aer-verify-action/gate@v0.2.8
         with:
           gate-name: CI
           shared-result: ${{ needs.shared-tests.result }}
@@ -285,7 +285,7 @@ jobs:
         shell: bash
         run: echo "AER Verify gate satisfied via verified skip (${{ needs.shared-tests.outputs.skip_reason }})."
       - if: needs.shared-tests.outputs.skip_verify != 'true' || needs.shared-tests.result != 'success'
-        uses: frank8ai/aer-verify-action/gate@v0.2.6
+        uses: frank8ai/aer-verify-action/gate@v0.2.8
         with:
           gate-name: AER Verify
           shared-result: ${{ needs.shared-tests.result }}
@@ -304,4 +304,4 @@ jobs:
           aer-fallback-reason: ${{ needs.aer-differential.outputs.fallback_reason }}
           aer-duration-seconds: ${{ needs.aer-differential.outputs.aer_duration_seconds }}
           auto-merge: ${{ vars.AER_AUTO_MERGE_ENABLED != 'false' && vars.AER_AUTO_MERGE_KILL_SWITCH != 'true' && 'true' || 'false' }}
-          auto-merge-tier: ${{ vars.AER_AUTO_MERGE_TIER || 'docs-deps-config' }}
+          auto-merge-tier: ${{ vars.AER_AUTO_MERGE_TIER || 'maximum' }}
