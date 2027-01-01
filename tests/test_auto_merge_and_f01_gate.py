@@ -97,7 +97,7 @@ class F01AuthoritativeGateTests(unittest.TestCase):
         self.assertEqual(compat["schemaVersion"], "aer-version-compatibility/v1")
         self.assertIn(compat["defaultRuntimeVersion"], compat["supportedRuntimeVersions"])
         self.assertTrue(compat["autoMergeDefaults"]["policyEnabledByDefault"])
-        self.assertEqual(compat["autoMergeDefaults"]["defaultTier"], "docs-deps-config")
+        self.assertEqual(compat["autoMergeDefaults"]["defaultTier"], "maximum")
 
 
 class F03AutoMergeGateTests(unittest.TestCase):

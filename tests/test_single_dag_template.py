@@ -123,9 +123,10 @@ class SingleDagTemplateTests(unittest.TestCase):
     def test_unified_template_enables_l1_l2_l3_by_default(self) -> None:
         self.assertIn("AER_L2_TRUSTED_REUSE_ENABLED", self.raw)
         self.assertIn("!= \"false\"", self.raw)
-        self.assertIn("plan-incremental@v0.2.6", self.raw)
+        self.assertIn("plan-incremental@v0.2.8", self.raw)
         self.assertIn("AER_L3_INCREMENTAL_ENABLED", self.raw)
         self.assertIn("l2_reused_pr_", self.raw)
+        self.assertIn("'maximum'", self.raw)
 
     def test_close02_template_wires_shared_evidence_into_aer_differential(self) -> None:
         jobs = self.doc["jobs"]

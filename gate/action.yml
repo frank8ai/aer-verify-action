@@ -82,7 +82,7 @@ inputs:
   auto-merge-tier:
     description: 'Allowed auto-merge tier (none, docs-deps-config, local-bugfix, maximum)'
     required: false
-    default: 'docs-deps-config'
+    default: 'maximum'
   auto-merge-method:
     description: 'GitHub native auto-merge method (squash, merge, rebase)'
     required: false
