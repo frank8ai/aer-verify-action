@@ -1,19 +1,21 @@
 {
   "schemaVersion": "aer-version-compatibility/v1",
-  "actionVersion": "v0.2.8",
-  "templateVersion": "v0.2.8",
-  "defaultRuntimeVersion": "v0.2.5",
+  "actionVersion": "v0.3.0",
+  "templateVersion": "v0.3.0",
+  "defaultRuntimeVersion": "v0.3.0",
   "supportedRuntimeVersions": [
     "v0.2.4",
     "v0.2.5-rc.1",
     "v0.2.5",
-    "v0.2.6"
+    "v0.2.6",
+    "v0.3.0"
   ],
   "binaryProductVersions": {
     "v0.2.4": "0.2.4",
     "v0.2.5-rc.1": "0.2.5-rc.1",
     "v0.2.5": "0.2.5",
-    "v0.2.6": "0.2.6"
+    "v0.2.6": "0.2.6",
+    "v0.3.0": "0.3.0"
   },
   "schemas": {
     "changeAcceptance": "change-acceptance/v1",

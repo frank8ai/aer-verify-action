@@ -56,7 +56,7 @@ class SingleDagTemplateTests(unittest.TestCase):
     def test_no_mutable_main_or_old_v023_in_template(self) -> None:
         self.assertNotIn("@main", self.raw)
         self.assertNotIn("v0.2.3", self.raw)
-        self.assertIn("v0.2.5", self.raw)
+        self.assertIn("v0.3.0", self.raw)
         self.assertIn("producer-attempt:", self.raw)
         self.assertIn("aer-producer-attempt:", self.raw)
 
@@ -123,7 +123,7 @@ class SingleDagTemplateTests(unittest.TestCase):
     def test_unified_template_enables_l1_l2_l3_by_default(self) -> None:
         self.assertIn("AER_L2_TRUSTED_REUSE_ENABLED", self.raw)
         self.assertIn("!= \"false\"", self.raw)
-        self.assertIn("plan-incremental@v0.2.8", self.raw)
+        self.assertIn("plan-incremental@v0.3.0", self.raw)
         self.assertIn("AER_L3_INCREMENTAL_ENABLED", self.raw)
         self.assertIn("l2_reused_pr_", self.raw)
         self.assertIn("'maximum'", self.raw)
