@@ -45,7 +45,7 @@ inputs:
   runtime-version:
     description: 'Exact AER runtime release tag used when auto-installing compiled binary'
     required: false
-    default: 'v0.2.6'
+    default: 'v0.2.5'
   release-repo:
     description: 'GitHub repository hosting approved compiled aer release assets'
     required: false

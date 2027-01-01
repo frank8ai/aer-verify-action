@@ -196,7 +196,7 @@ jobs:
           base-sha: ${{ github.event.pull_request.base.sha || '' }}
           head-sha: ${{ github.event.pull_request.head.sha || github.sha }}
           force-full: ${{ (inputs.force_full_ci == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'true' || 'false' }}
-          runtime-version: 'v0.2.6'
+          runtime-version: 'v0.2.5'
 
       - id: shared
         if: steps.scope.outputs.skip_verify != 'true'
@@ -206,7 +206,7 @@ jobs:
           test-command: "python3 -m pytest -q"
           contract-path: '.aer/acceptance/default.yml'
           docker-image: "python:3.12-slim"
-          runtime-version: 'v0.2.6'
+          runtime-version: 'v0.2.5'
           retention-days: 7
 
   aer-differential:
@@ -241,7 +241,7 @@ jobs:
         uses: frank8ai/aer-verify-action@v0.2.8
         env: { GIT_NO_REPLACE_OBJECTS: '1', GH_TOKEN: '${{ github.token }}', GITHUB_TOKEN: '${{ github.token }}' }
         with:
-          version: 'v0.2.6'
+          version: 'v0.2.5'
           docker-image: ${{ needs.shared-tests.outputs.image_digest || 'python:3.12-slim' }}
           contract-path: '.aer/acceptance/default.yml'
           shared-evidence-path: ${{ (needs.shared-tests.result == 'success' && inputs.force_full_ci != true && vars.CI_DISABLE_REUSE != 'true' && !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-full-ci'))) && 'artifacts/shared/shared-result.json' || '' }}
