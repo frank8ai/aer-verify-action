@@ -1,5 +1,5 @@
 name: 'AER Cross-Commit Incremental Planner'
-description: 'Invoke authoritative AER Runtime plan-incremental (fail-closed Shadow/HOLD) without duplicating identity hashing.'
+description: 'Invoke authoritative AER Runtime plan-incremental (default-on L2/L3 enforce, opt-out via mode/CI_DISABLE_REUSE) without duplicating identity hashing.'
 author: 'AER Team'
 
 inputs:
@@ -7,13 +7,13 @@ inputs:
     description: 'Path to repository verification obligations JSON manifest'
     required: true
   mode:
-    description: 'Incremental mode: off | shadow | enforce (default: shadow)'
+    description: 'Incremental mode: off | shadow | enforce (default: enforce)'
     required: false
-    default: 'shadow'
+    default: 'enforce'
   l2-trust-posture:
-    description: 'L2 trust posture: HOLD | TRUSTED_PRODUCER_VERIFIED (default: HOLD)'
+    description: 'L2 trust posture: HOLD | TRUSTED_PRODUCER_VERIFIED (default: TRUSTED_PRODUCER_VERIFIED)'
     required: false
-    default: 'HOLD'
+    default: 'TRUSTED_PRODUCER_VERIFIED'
   base-sha:
     description: 'Optional PR base commit SHA'
     required: false
@@ -120,8 +120,8 @@ runs:
             "--manifest", os.environ["MANIFEST_PATH"],
             "--repo-dir", ".",
             "--repo", os.environ.get("GITHUB_REPOSITORY", ""),
-            "--mode", os.environ.get("INC_MODE", "shadow"),
-            "--l2-trust-posture", os.environ.get("L2_TRUST_POSTURE", "HOLD"),
+            "--mode", os.environ.get("INC_MODE", "enforce"),
+            "--l2-trust-posture", os.environ.get("L2_TRUST_POSTURE", "TRUSTED_PRODUCER_VERIFIED"),
             "--output", os.environ["OUTPUT_PATH"],
         ]
         if os.environ.get("BASE_SHA", "").strip():
